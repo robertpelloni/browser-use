@@ -1066,6 +1066,8 @@ class ChatGoogle(BaseChatModel):
 
 					return ChatInvokeCompletion(
 						completion=text,
+						text_parts=text_parts if text_parts else None,
+						thinking=thinking,
 						usage=usage,
 						stop_reason=self._get_stop_reason(response),
 						tool_calls=tool_calls,
@@ -1094,6 +1096,9 @@ class ChatGoogle(BaseChatModel):
 
 						usage = self._get_usage(response)
 
+						# Extract thinking content (Gemini 3 specific)
+						thinking = self._extract_thinking(response)
+
 						# Handle case where response.parsed might be None
 						if response.parsed is None:
 							self.logger.debug('📝 Parsing JSON from text response')
@@ -1113,6 +1118,7 @@ class ChatGoogle(BaseChatModel):
 									parsed_data = json.loads(text)
 									return ChatInvokeCompletion(
 										completion=output_format.model_validate(parsed_data),
+										thinking=thinking,
 										usage=usage,
 										stop_reason=self._get_stop_reason(response),
 									)
@@ -1136,6 +1142,7 @@ class ChatGoogle(BaseChatModel):
 						if isinstance(response.parsed, output_format):
 							return ChatInvokeCompletion(
 								completion=response.parsed,
+								thinking=thinking,
 								usage=usage,
 								stop_reason=self._get_stop_reason(response),
 							)
@@ -1143,6 +1150,7 @@ class ChatGoogle(BaseChatModel):
 							# If it's not the expected type, try to validate it
 							return ChatInvokeCompletion(
 								completion=output_format.model_validate(response.parsed),
+								thinking=thinking,
 								usage=usage,
 								stop_reason=self._get_stop_reason(response),
 							)
@@ -1178,6 +1186,9 @@ class ChatGoogle(BaseChatModel):
 
 						usage = self._get_usage(response)
 
+						# Extract thinking content (Gemini 3 specific)
+						thinking = self._extract_thinking(response)
+
 						# Try to extract JSON from the text response
 						if response.text:
 							try:
@@ -1194,6 +1205,7 @@ class ChatGoogle(BaseChatModel):
 								parsed_data = json.loads(text)
 								return ChatInvokeCompletion(
 									completion=output_format.model_validate(parsed_data),
+									thinking=thinking,
 									usage=usage,
 									stop_reason=self._get_stop_reason(response),
 								)
