@@ -380,6 +380,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._url_shortening_limit = _url_shortening_limit
 
 		self.sensitive_data = sensitive_data
+		self.disable_thinking = disable_thinking
 
 		self.sample_images = sample_images
 

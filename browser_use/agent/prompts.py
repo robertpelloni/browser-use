@@ -51,6 +51,10 @@ class SystemPrompt:
 		else:
 			self._load_prompt_template()
 			prompt = self.prompt_template.format(max_actions=self.max_actions_per_step)
+			
+			# Modify prompt if thinking is disabled
+			if disable_thinking:
+				prompt = self._remove_thinking_requirements(prompt)
 
 		if extend_system_message:
 			prompt += f'\n{extend_system_message}'
@@ -90,6 +94,25 @@ class SystemPrompt:
 				self.prompt_template = f.read()
 		except Exception as e:
 			raise RuntimeError(f'Failed to load system prompt template: {e}')
+
+	def _remove_thinking_requirements(self, prompt: str) -> str:
+		"""Remove thinking requirements from the system prompt when thinking is disabled."""
+		# Remove the reasoning_rules section that mandates thinking
+		import re
+		
+		# Remove the entire reasoning_rules section
+		prompt = re.sub(r'<reasoning_rules>.*?</reasoning_rules>', '', prompt, flags=re.DOTALL)
+		
+		# Remove the thinking field from the output format
+		prompt = re.sub(r'"thinking": "A structured.*?",\s*', '', prompt, flags=re.DOTALL)
+		
+		# Update the output format description to remove thinking reference
+		prompt = prompt.replace(
+			'You must reason explicitly and systematically at every step in your `thinking` block.',
+			'You must analyze the situation and determine the next action to take.'
+		)
+		
+		return prompt
 
 	def get_system_message(self) -> SystemMessage:
 		"""
