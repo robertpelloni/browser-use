@@ -2,7 +2,6 @@
 
 import base64
 import logging
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 

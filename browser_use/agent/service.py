@@ -1663,12 +1663,7 @@ class Agent(
 			return None
 
 	async def _judge_and_log(self) -> None:
-		"""Run judge evaluation and log the verdict.
-
-		The judge verdict is attached to the action result but does NOT override
-		last_result.success — that stays as the agent's self-report. Telemetry
-		sends both values so the eval platform can compare agent vs judge.
-		"""
+		"""Run judge evaluation and log the verdict"""
 		judgement = await self._judge_trace()
 
 		# Attach judgement to last action result
@@ -2419,7 +2414,7 @@ class Agent(
 		if self.history.is_done():
 			await self.log_completion()
 
-			# Run full judge before done callback if enabled
+			# Run judge before done callback if enabled
 			if self.settings.use_judge:
 				await self._judge_and_log()
 
@@ -2630,7 +2625,7 @@ class Agent(
 		if self.history.is_done():
 			await self.log_completion()
 
-			# Run full judge before done callback if enabled
+			# Run judge before done callback if enabled
 			if self.settings.use_judge:
 				await self._judge_and_log()
 
