@@ -772,8 +772,6 @@ class DomService:
 		self,
 		target_id: TargetID,
 		all_frames: dict | None = None,
-		initial_html_frames: list[EnhancedDOMTreeNode] | None = None,
-		initial_total_frame_offset: DOMRect | None = None,
 		iframe_depth: int = 0,
 	) -> tuple[EnhancedDOMTreeNode, dict[str, float]]:
 		"""Get the DOM tree for a specific target.
@@ -781,8 +779,6 @@ class DomService:
 		Args:
 			target_id: Target ID of the page to get the DOM tree for.
 			all_frames: Pre-fetched frame hierarchy to avoid redundant CDP calls (optional, lazy fetch if None)
-			initial_html_frames: List of HTML frame nodes encountered so far
-			initial_total_frame_offset: Accumulated coordinate offset
 			iframe_depth: Current depth of iframe nesting to prevent infinite recursion
 
 		Returns:
