@@ -1064,7 +1064,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 			# Phase 2: Get model output and execute actions
 			await self._get_next_action(browser_state_summary)
-			await self._execute_actions()
 
 			# Phase 3: Post-processing
 			await self._post_process()
@@ -1076,6 +1075,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		finally:
 			await self._finalize(browser_state_summary)
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='prepare_context')
 	async def _prepare_context(self, step_info: AgentStepInfo | None = None) -> BrowserStateSummary:
 		"""Prepare the context for the step: browser state, action models, page actions"""
 		# step_start_time is now set in step() method
@@ -1166,16 +1166,61 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 	@observe_debug(ignore_input=True, name='get_next_action')
 	async def _get_next_action(self, browser_state_summary: BrowserStateSummary) -> None:
-		"""Execute LLM interaction with retry logic and handle callbacks"""
+		"""Execute LLM interaction with parallel tasks for true parallel execution"""
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(
 			f'🤖 Step {self.state.n_steps}: Calling LLM with {len(input_messages)} messages (model: {self.llm.model})...'
 		)
 
+		action_execution_task = None
+		
 		try:
-			model_output = await asyncio.wait_for(
-				self._get_model_output_with_retry(input_messages), timeout=self.settings.llm_timeout
-			)
+			# Check if the LLM supports parallel tasks (Google chat)
+			if hasattr(self.llm, 'astream_parallel_tasks'):
+				# Use the new parallel tasks approach
+				actions_task, complete_response_task = await self.llm.astream_parallel_tasks(input_messages, self.AgentOutput)
+				
+				# Wait for actions to be available and start execution immediately
+				actions_completion = await actions_task
+				if actions_completion and actions_completion.completion.action:
+					self.state.last_model_output = actions_completion.completion
+					await self._raise_if_stopped_or_paused()
+					
+					# Start action execution in parallel
+					action_execution_task = asyncio.create_task(self._execute_actions())
+				
+				# Wait for complete response and handle callbacks
+				complete_response_completion = await complete_response_task
+				self.state.last_model_output = complete_response_completion.completion
+				await self._raise_if_stopped_or_paused()
+				
+				# Handle callbacks while actions execute in parallel
+				await self._handle_post_llm_processing(browser_state_summary, input_messages)
+				
+			else:
+				# Fallback to original streaming approach
+				first_yield_received = False
+				async for completion in self._get_model_output_with_retry_streaming(input_messages):
+					# First yield: actions - start execution immediately
+					if completion.action and not first_yield_received:
+						first_yield_received = True
+						self.state.last_model_output = completion
+						await self._raise_if_stopped_or_paused()
+						
+						action_execution_task = asyncio.create_task(self._execute_actions())
+						
+					else:
+						# Final yield: complete response - handle callbacks while actions execute in parallel
+						self.state.last_model_output = completion
+						await self._raise_if_stopped_or_paused()
+						
+						# Handle callbacks while actions execute in parallel
+						await self._handle_post_llm_processing(browser_state_summary, input_messages)
+			
+			# Wait for action execution to complete
+			if action_execution_task:
+				await action_execution_task
+				
 		except TimeoutError:
 
 			@observe(name='_llm_call_timed_out_with_input')
@@ -1200,6 +1245,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# check again if Ctrl+C was pressed before we commit the output to history
 		await self._check_stop_or_pause()
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='execute_actions_parallel')
 	async def _execute_actions(self) -> None:
 		"""Execute the actions from model output"""
 		if self.state.last_model_output is None:
@@ -1208,6 +1254,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		result = await self.multi_act(self.state.last_model_output.action)
 		self.state.last_result = result
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='post_process_parallel')
 	async def _post_process(self) -> None:
 		"""Handle post-action processing like download tracking and result logging"""
 		assert self.browser_session is not None, 'BrowserSession is not set up'
@@ -1247,6 +1294,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				for i, file_path in enumerate(self.state.last_result[-1].attachments):
 					self.logger.info(f'👉 Attachment {i + 1 if total_attachments > 1 else ""}: {file_path}')
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='handle_step_error')
 	async def _handle_step_error(self, error: Exception) -> None:
 		"""Handle all types of errors that can occur during a step"""
 
@@ -1695,6 +1743,85 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		return model_output
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='get_model_output_streaming')
+	async def _get_model_output_with_retry_streaming(self, input_messages: list[BaseMessage]):
+		"""Get model output with streaming and retry logic for empty actions"""
+		urls_replaced = self._process_messsages_and_replace_long_urls_shorter_ones(input_messages)
+		
+		first_yield_done = False
+		final_model_output = None
+		
+		try:
+			async for completion in self.llm.astream(input_messages, output_format=self.AgentOutput):
+				parsed = completion.completion
+				
+				# Replace any shortened URLs in the LLM response back to original URLs
+				if urls_replaced:
+					self._recursive_process_all_strings_inside_pydantic_model(parsed, urls_replaced)
+
+				# Cut the number of actions to max_actions_per_step if needed
+				if len(parsed.action) > self.settings.max_actions_per_step:
+					parsed.action = parsed.action[: self.settings.max_actions_per_step]
+
+				# First yield: actions only
+				if parsed.action and not first_yield_done:
+					first_yield_done = True
+					if not (hasattr(self.state, 'paused') and (self.state.paused or self.state.stopped)):
+						log_response(parsed, self.tools.registry.registry, self.logger)
+					self._log_next_action_summary(parsed)
+					yield parsed
+				
+				# Keep track of final output
+				final_model_output = parsed
+			
+			# Final yield: complete response
+			if final_model_output:
+				yield final_model_output
+				
+		except ValidationError:
+			# Just re-raise - Pydantic's validation errors are already descriptive
+			raise
+		
+		# Handle retry logic if no actions were yielded
+		if not first_yield_done or not final_model_output or not final_model_output.action:
+			self.logger.warning('Model returned empty action. Retrying...')
+
+			clarification_message = UserMessage(
+				content='You forgot to return an action. Please respond with a valid JSON action according to the expected schema with your assessment and next actions.'
+			)
+
+			retry_messages = input_messages + [clarification_message]
+			
+			# Retry with regular get_model_output (fallback to non-streaming)
+			model_output = await self.get_model_output(retry_messages)
+
+			if not model_output.action or all(action.model_dump() == {} for action in model_output.action):
+				self.logger.warning('Model still returned empty after retry. Inserting safe noop action.')
+				action_instance = self.ActionModel()
+				setattr(
+					action_instance,
+					'done',
+					{
+						'success': False,
+						'text': 'No next action returned by LLM!',
+					},
+				)
+				model_output.action = [action_instance]
+
+			yield model_output
+
+	@observe_debug(ignore_input=True, ignore_output=True, name='get_model_output_streaming_timeout')
+	async def _get_model_output_with_retry_streaming_with_timeout(self, input_messages: list[BaseMessage], timeout: int):
+		"""Wrapper for streaming with timeout handling"""
+		import time
+		start_time = time.time()
+		
+		async for completion in self._get_model_output_with_retry_streaming(input_messages):
+			if time.time() - start_time > timeout:
+				raise TimeoutError(f'LLM call timed out after {timeout} seconds. Keep your thinking and output short.')
+			yield completion
+
+	@observe_debug(ignore_input=True, ignore_output=True, name='handle_post_llm_processing_parallel')
 	async def _handle_post_llm_processing(
 		self,
 		browser_state_summary: BrowserStateSummary,

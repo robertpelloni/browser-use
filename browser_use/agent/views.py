@@ -398,6 +398,11 @@ class AgentOutput(BaseModel):
 		...,
 		json_schema_extra={'min_items': 1},  # Ensure at least one action is provided
 	)
+	
+	thinking: str | None = None
+	evaluation_previous_goal: str | None = None
+	memory: str | None = None
+	next_goal: str | None = None
 
 	@classmethod
 	def model_json_schema(cls, **kwargs):
