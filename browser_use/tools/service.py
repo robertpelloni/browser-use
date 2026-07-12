@@ -194,8 +194,12 @@ class Tools(ToolsExecutionMixin, Generic[Context]):
 				content, content_stats = await extract_clean_markdown(
 					browser_session=browser_session, extract_links=extract_links, extract_images=extract_images
 				)
+
+				# Add method info to stats
+				content_stats['extraction_mode'] = mode.value if mode else 'auto'
+
 			except Exception as e:
-				raise RuntimeError(f'Could not extract clean markdown: {type(e).__name__}')
+				raise RuntimeError(f'Could not extract structured content: {type(e).__name__}: {e}')
 
 		# 			# Original content length for processing
 		# 			final_filtered_length = content_stats['final_filtered_chars']
@@ -216,6 +220,26 @@ class Tools(ToolsExecutionMixin, Generic[Context]):
 			if chunk.overlap_prefix:
 				content = chunk.overlap_prefix + '\n' + content
 
+			# Use smart truncation that respects document structure
+			content, truncation_info = smart_truncate(
+				content=content,
+				max_chars=MAX_CHAR_LIMIT,
+				start_from=start_from_char,
+			)
+
+			# Check for truncation errors
+			if 'error' in truncation_info:
+				return ActionResult(error=truncation_info['error'])
+
+			# Merge truncation info into stats
+			content_stats.update(truncation_info)
+
+			# Build stats summary
+			stats_parts = [
+				f'Extracted {total_text_chars:,} chars from {section_count} sections with {total_interactive} interactive elements',
+			]
+			if main_content_found:
+				stats_parts.append('Main content region detected and used')
 			if start_from_char > 0:
 				content_stats['started_from_char'] = start_from_char
 			if truncated:
@@ -322,7 +346,7 @@ You will be given a query, a JSON Schema, and the markdown of a webpage that has
 
 			# --- Free-text extraction path (default) ---
 			system_prompt = """
-You are an expert at extracting data from the markdown of a webpage.
+You are an expert at extracting data from structured webpage content.
 
 		# <input>
 		# You will be given a query and the markdown of a webpage that has been filtered to remove noise and advertising content.

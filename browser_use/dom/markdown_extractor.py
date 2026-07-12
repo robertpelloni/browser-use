@@ -3,6 +3,12 @@ Shared markdown extraction utilities for browser content processing.
 
 This module provides a unified interface for extracting clean markdown from browser content,
 used by both the tools service and page actor.
+
+Key improvements over naive HTML-to-markdown:
+1. Uses accessibility tree to identify main content vs boilerplate
+2. Semantic JSON detection instead of arbitrary size thresholds
+3. Structure-aware preprocessing that preserves tables, forms, lists
+4. Extraction metadata for transparency about what was filtered
 """
 
 import re
@@ -10,6 +16,10 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
+from browser_use.dom.content_filter import (
+	find_main_content_root,
+	is_spa_state_json,
+)
 from browser_use.dom.serializer.html_serializer import HTMLSerializer
 from browser_use.dom.service import DomService
 from browser_use.dom.views import MarkdownChunk
@@ -40,11 +50,17 @@ async def extract_clean_markdown(
 	    extract_images: Whether to preserve inline image src URLs in markdown
 
 	Returns:
-	    tuple: (clean_markdown_content, content_statistics)
+		tuple: (clean_markdown_content, content_statistics)
 
 	Raises:
-	    ValueError: If neither browser_session nor (dom_service + target_id) are provided
+		ValueError: If neither browser_session nor (dom_service + target_id) are provided
 	"""
+	# Import here to avoid circular imports
+	from browser_use.tools.views import ExtractionMode
+
+	if mode is None:
+		mode = ExtractionMode.AUTO
+
 	# Validate input parameters
 	if browser_session is not None:
 		if dom_service is not None or target_id is not None:
@@ -55,16 +71,34 @@ async def extract_clean_markdown(
 		method = 'enhanced_dom_tree'
 	elif dom_service is not None and target_id is not None:
 		# DOM service path (page actor)
-		# Lazy fetch all_frames inside get_dom_tree if needed (for cross-origin iframes)
 		enhanced_dom_tree, _ = await dom_service.get_dom_tree(target_id=target_id, all_frames=None)
-		current_url = None  # Not available via DOM service
+		current_url = None
 		method = 'dom_service'
 	else:
 		raise ValueError('Must provide either browser_session or both dom_service and target_id')
 
+	# Try to find main content region using accessibility tree
+	removed_regions: list[str] = []
+	main_content_found = False
+
+	if mode in (ExtractionMode.AUTO, ExtractionMode.MAIN_CONTENT):
+		main_content_root = find_main_content_root(enhanced_dom_tree)
+		if main_content_root is not None:
+			main_content_found = True
+			# Use main content root for extraction
+			extraction_root = main_content_root
+			removed_regions.append('Used main content region (skipped navigation, header, footer)')
+		else:
+			# Fall back to full page
+			extraction_root = enhanced_dom_tree
+			if mode == ExtractionMode.AUTO:
+				removed_regions.append('No main content region found - using full page')
+	else:
+		extraction_root = enhanced_dom_tree
+
 	# Use the HTML serializer with the enhanced DOM tree
 	html_serializer = HTMLSerializer(extract_links=extract_links)
-	page_html = html_serializer.serialize(enhanced_dom_tree)
+	page_html = html_serializer.serialize(extraction_root)
 
 	original_html_length = len(page_html)
 
@@ -93,18 +127,22 @@ async def extract_clean_markdown(
 	# Minimal cleanup - markdownify already does most of the work
 	content = re.sub(r'%[0-9A-Fa-f]{2}', '', content)  # Remove any remaining URL encoding
 
-	# Apply light preprocessing to clean up excessive whitespace
-	content, chars_filtered = _preprocess_markdown_content(content)
+	# Apply smart preprocessing to clean up content
+	content, preprocess_stats = _preprocess_markdown_content(content, mode)
 
 	final_filtered_length = len(content)
 
-	# Content statistics
+	# Build content statistics
 	stats = {
 		'method': method,
+		'extraction_mode': mode.value if mode else 'auto',
 		'original_html_chars': original_html_length,
 		'initial_markdown_chars': initial_markdown_length,
-		'filtered_chars_removed': chars_filtered,
+		'filtered_chars_removed': preprocess_stats['chars_filtered'],
 		'final_filtered_chars': final_filtered_length,
+		'main_content_found': main_content_found,
+		'removed_regions': removed_regions,
+		'preprocessing': preprocess_stats,
 	}
 
 	# Add URL to stats if available
@@ -116,9 +154,7 @@ async def extract_clean_markdown(
 
 async def _get_enhanced_dom_tree_from_browser_session(browser_session: 'BrowserSession'):
 	"""Get enhanced DOM tree from browser session via DOMWatchdog."""
-	# Get the enhanced DOM tree from DOMWatchdog
-	# This captures the current state of the page including dynamic content, shadow roots, etc.
-	dom_watchdog: DOMWatchdog | None = browser_session._dom_watchdog
+	dom_watchdog: 'DOMWatchdog | None' = browser_session._dom_watchdog
 	assert dom_watchdog is not None, 'DOMWatchdog not available'
 
 	# Use cached enhanced DOM tree if available, otherwise build it
@@ -447,39 +483,65 @@ def _force_split_block(block: str, max_size: int) -> list[str]:
 
 def _preprocess_markdown_content(content: str, max_newlines: int = 3) -> tuple[str, int]:
 	"""
-	Light preprocessing of markdown output - minimal cleanup with JSON blob removal.
+	Smart preprocessing of markdown output using semantic detection.
+
+	Unlike the old approach that used arbitrary size thresholds (100 chars),
+	this uses pattern detection to identify SPA state vs legitimate content.
 
 	Args:
-	    content: Markdown content to lightly filter
-	    max_newlines: Maximum consecutive newlines to allow
+		content: Markdown content to filter
+		mode: Extraction mode for context-aware filtering
+		max_newlines: Maximum consecutive newlines to allow
 
 	Returns:
-	    tuple: (filtered_content, chars_filtered)
+		tuple: (filtered_content, preprocessing_stats)
 	"""
+	from browser_use.tools.views import ExtractionMode
+
+	if mode is None:
+		mode = ExtractionMode.AUTO
+
 	original_length = len(content)
+	stats: dict[str, Any] = {
+		'json_blobs_removed': 0,
+		'empty_lines_removed': 0,
+		'whitespace_normalized': False,
+		'chars_filtered': 0,
+	}
 
-	# Remove JSON blobs (common in SPAs like LinkedIn, Facebook, etc.)
-	# These are often embedded as `{"key":"value",...}` and can be massive
-	# Match JSON objects/arrays that are at least 100 chars long
-	# This catches SPA state/config data without removing small inline JSON
-	content = re.sub(r'`\{["\w].*?\}`', '', content, flags=re.DOTALL)  # Remove JSON in code blocks
-	content = re.sub(r'\{"\$type":[^}]{100,}\}', '', content)  # Remove JSON with $type fields (common pattern)
-	content = re.sub(r'\{"[^"]{5,}":\{[^}]{100,}\}', '', content)  # Remove nested JSON objects
+	# Step 1: Remove JSON that looks like SPA framework state
+	# Use semantic detection instead of size-based heuristics
+	content, json_removed = _remove_spa_state_json(content)
+	stats['json_blobs_removed'] = json_removed
 
-	# Compress consecutive newlines (4+ newlines become max_newlines)
-	content = re.sub(r'\n{4,}', '\n' * max_newlines, content)
+	# Step 2: Compress consecutive newlines (4+ newlines become max_newlines)
+	if '\n\n\n\n' in content:
+		content = re.sub(r'\n{4,}', '\n' * max_newlines, content)
+		stats['whitespace_normalized'] = True
 
-	# Remove lines that are only whitespace
+	# Step 3: Remove lines that are only whitespace (but preserve structure)
 	lines = content.split('\n')
 	filtered_lines = []
+	empty_count = 0
+
 	for line in lines:
 		stripped = line.strip()
-		# Keep all non-empty lines
+
+		# Always keep non-empty lines
 		if stripped:
-			# Skip lines that look like JSON (start with { or [ and are very long)
-			if (stripped.startswith('{') or stripped.startswith('[')) and len(stripped) > 100:
-				continue
 			filtered_lines.append(line)
+			continue
+
+		# Keep some empty lines for structure (but not too many consecutive)
+		if empty_count < 2:
+			filtered_lines.append('')
+			empty_count += 1
+		else:
+			stats['empty_lines_removed'] += 1
+
+		# Reset counter on non-empty
+		if stripped:
+			empty_count = 0
 
 	content = '\n'.join(filtered_lines)
 	content = content.strip()
