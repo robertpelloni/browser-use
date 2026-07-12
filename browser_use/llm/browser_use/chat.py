@@ -60,6 +60,7 @@ class ChatBrowserUse(BaseChatModel):
 			model: Model name to use. Options:
 				- 'bu-2-0' or 'bu-latest': Default model (latest premium)
 				- 'bu-1-0': Previous generation model
+				- 'bu-3' or 'bu-3-max': Latest generation models
 				- 'browser-use/bu-30b-a3b-preview': Browser Use Open Source Model
 				- Provider-prefixed ids resolved by the gateway, e.g. 'anthropic/claude-sonnet-4-6',
 				  'openai/gpt-5.5', 'google/gemini-3-pro'.
@@ -81,11 +82,11 @@ class ChatBrowserUse(BaseChatModel):
 				"'openai/gpt-5.5', or 'google/gemini-3-pro'."
 			)
 
-		# Normalize bu-latest to the current latest model
-		if model == 'bu-latest':
-			self.model = 'bu-2-0'
-		else:
-			self.model = model
+		model_aliases = {
+			'bu-latest': 'bu-2-0',
+			'bu-3-0': 'bu-3',
+		}
+		self.model = model_aliases.get(model, model)
 
 		self.fast = False
 		self.api_key = api_key or os.getenv('BROWSER_USE_API_KEY')

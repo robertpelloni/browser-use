@@ -267,6 +267,11 @@ class Agent(
 			if isinstance(model_name, str) and model_name.rsplit('/', 1)[-1].startswith('claude-sonnet'):
 				llm_screenshot_size = (1400, 850)
 				logger.info('🖼️  Auto-configured LLM screenshot size for Claude Sonnet: 1400x850')
+		extend_system_message = extend_with_qa_testing_system_prompt(
+			extend_system_message,
+			task=task,
+			source=source,
+		)
 
 		if page_extraction_llm is None:
 			page_extraction_llm = llm
