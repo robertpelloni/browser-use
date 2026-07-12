@@ -64,6 +64,27 @@ except ImportError:
 	PYPDF_AVAILABLE = False
 
 
+def _strip_js_comments(js_code: str) -> str:
+	"""
+	Remove JavaScript comments before CDP evaluation.
+	CDP's Runtime.evaluate doesn't handle comments in all contexts.
+
+	Args:
+		js_code: JavaScript code potentially containing comments
+
+	Returns:
+		JavaScript code with comments stripped
+	"""
+	# Remove single-line comments (// ...) but preserve URLs (http://, https://)
+	# Negative lookbehind (?<!:) ensures we don't match // in URLs
+	js_code = re.sub(r'(?<!:)//(?!/\w).*$', '', js_code, flags=re.MULTILINE)
+
+	# Remove multi-line comments (/* ... */)
+	js_code = re.sub(r'/\*.*?\*/', '', js_code, flags=re.DOTALL)
+
+	return js_code
+
+
 async def evaluate(code: str, browser_session: BrowserSession) -> Any:
 	"""
 	Execute JavaScript code in the browser and return the result.
@@ -84,7 +105,117 @@ async def evaluate(code: str, browser_session: BrowserSession) -> Any:
 		})()
 		''')
 	"""
+	# Strip JavaScript comments before CDP evaluation (CDP doesn't support them in all contexts)
+	code = _strip_js_comments(code)
+
 	cdp_session = await browser_session.get_or_create_cdp_session()
+
+	# Inject jQuery and Lodash if not already present (for convenience with DOM queries and data processing)
+	try:
+		# Check if jQuery is already loaded
+		jquery_check = await cdp_session.cdp_client.send.Runtime.evaluate(
+			params={'expression': 'typeof jQuery !== "undefined" && typeof $ !== "undefined"', 'returnByValue': True},
+			session_id=cdp_session.session_id,
+		)
+		jquery_exists = jquery_check.get('result', {}).get('value', False)
+
+		if not jquery_exists:
+			# Inject jQuery from CDN with proper wait
+			jquery_injection = '''
+			(function() {
+				if (typeof jQuery === 'undefined') {
+					var script = document.createElement('script');
+					script.src = 'https://code.jquery.com/jquery-3.7.1.slim.min.js';
+					script.integrity = 'sha256-kmHvs0B+OpCW5GVHUNjv9rOmY0IvSIRcf7zGUDTDQM8=';
+					script.crossOrigin = 'anonymous';
+					document.head.appendChild(script);
+					return new Promise(resolve => {
+						script.onload = () => {
+							var checkReady = setInterval(() => {
+								if (typeof jQuery !== 'undefined' && typeof $ !== 'undefined') {
+									clearInterval(checkReady);
+									resolve(true);
+								}
+							}, 10);
+							setTimeout(() => {
+								clearInterval(checkReady);
+								resolve(false);
+							}, 5000);
+						};
+						script.onerror = () => resolve(false);
+					});
+				}
+				return true;
+			})()
+			'''
+			inject_result = await cdp_session.cdp_client.send.Runtime.evaluate(
+				params={'expression': jquery_injection, 'returnByValue': True, 'awaitPromise': True},
+				session_id=cdp_session.session_id,
+			)
+
+			# Verify jQuery is actually available
+			if inject_result.get('result', {}).get('value'):
+				verify_check = await cdp_session.cdp_client.send.Runtime.evaluate(
+					params={'expression': 'typeof $ === "function"', 'returnByValue': True},
+					session_id=cdp_session.session_id,
+				)
+				if not verify_check.get('result', {}).get('value', False):
+					logger.warning('jQuery injection reported success but $ is not a function')
+	except Exception as jquery_error:
+		# jQuery injection failed, but continue anyway - user code might not need it
+		logger.debug(f'jQuery injection failed (non-critical): {jquery_error}')
+
+	# Inject Lodash if not already present (for data processing and manipulation)
+	try:
+		lodash_check = await cdp_session.cdp_client.send.Runtime.evaluate(
+			params={'expression': 'typeof _ !== "undefined"', 'returnByValue': True},
+			session_id=cdp_session.session_id,
+		)
+		lodash_exists = lodash_check.get('result', {}).get('value', False)
+
+		if not lodash_exists:
+			# Inject Lodash from CDN with proper wait
+			lodash_injection = '''
+			(function() {
+				if (typeof _ === 'undefined') {
+					var script = document.createElement('script');
+					script.src = 'https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js';
+					script.integrity = 'sha256-qXBd/EfAdjOA2FGrGAG+b3YBn2tn5A6bhz+LSgYD96k=';
+					script.crossOrigin = 'anonymous';
+					document.head.appendChild(script);
+					return new Promise(resolve => {
+						script.onload = () => {
+							var checkReady = setInterval(() => {
+								if (typeof _ !== 'undefined' && typeof _.groupBy === 'function') {
+									clearInterval(checkReady);
+									resolve(true);
+								}
+							}, 10);
+							setTimeout(() => {
+								clearInterval(checkReady);
+								resolve(false);
+							}, 5000);
+						};
+						script.onerror = () => resolve(false);
+					});
+				}
+				return true;
+			})()
+			'''
+			inject_result = await cdp_session.cdp_client.send.Runtime.evaluate(
+				params={'expression': lodash_injection, 'returnByValue': True, 'awaitPromise': True},
+				session_id=cdp_session.session_id,
+			)
+
+			if inject_result.get('result', {}).get('value'):
+				verify_check = await cdp_session.cdp_client.send.Runtime.evaluate(
+					params={'expression': 'typeof _ === "function"', 'returnByValue': True},
+					session_id=cdp_session.session_id,
+				)
+				if not verify_check.get('result', {}).get('value', False):
+					logger.warning('Lodash injection reported success but _ is not a function')
+	except Exception as lodash_error:
+		logger.debug(f'Lodash injection failed (non-critical): {lodash_error}')
 
 	try:
 		# Execute JavaScript with proper error handling
@@ -107,20 +238,46 @@ async def evaluate(code: str, browser_session: BrowserSession) -> Any:
 				elif 'value' in exc_obj:
 					error_details.append(str(exc_obj['value']))
 
-			# Build comprehensive error message
+			# Build comprehensive error message with full CDP context
 			error_msg = f'JavaScript execution error: {error_text}'
 			if error_details:
 				error_msg += f'\nDetails: {" | ".join(error_details)}'
-			if 'lineNumber' in exception:
-				error_msg += f'\nat line {exception["lineNumber"]}'
-				# Try to extract the offending line from the code
-				try:
-					lines = code.split('\n')
-					line_num = exception['lineNumber'] - 1
-					if 0 <= line_num < len(lines):
-						error_msg += f'\nOffending line: {lines[line_num].strip()}'
-				except Exception:
-					pass
+
+			# Track if this is a cryptic error with no useful info
+			is_cryptic_error = False
+			line_num = exception.get('lineNumber')
+			col_num = exception.get('columnNumber')
+
+			# Check for cryptic "line 0 column 0" errors
+			if (line_num == 0 or line_num is None) and (col_num == 0 or col_num is None):
+				is_cryptic_error = True
+
+			# Add column number if available
+			if col_num is not None:
+				error_msg += f' (column {col_num})'
+
+			# Add stack trace if available
+			if 'stackTrace' in exception and exception['stackTrace'].get('callFrames'):
+				frames = exception['stackTrace']['callFrames']
+				if frames:
+					error_msg += '\n\nStack trace:'
+					for frame in frames[:3]:  # Show first 3 frames
+						func_name = frame.get('functionName', '<anonymous>')
+						line = frame.get('lineNumber', '?')
+						col = frame.get('columnNumber', '?')
+						error_msg += f'\n  at {func_name} (line {line}, col {col})'
+
+			# Add guidance for cryptic CDP errors
+			if is_cryptic_error:
+				error_msg += '\n\n💡 This is a cryptic CDP error with no useful location info. This is a CDP environment limitation, not your fault.'
+				error_msg += '\n  • Simplify the JavaScript - break into smaller steps'
+				error_msg += '\n  • Use different selectors or DOM methods'
+				error_msg += '\n  • Try an alternative strategy to achieve the same goal'
+				# Show first 200 chars of the JS code
+				code_preview = code[:100].replace('\n', ' ')
+				if len(code) > 100:
+					code_preview += '... Truncated'
+				error_msg += f'\n\nYour JS code: {code_preview}'
 
 			raise RuntimeError(error_msg)
 
@@ -175,7 +332,26 @@ def create_namespace(
 		result = await namespace['evaluate']('document.title')
 	"""
 	if tools is None:
-		tools = Tools()
+		# For code-use mode, include click, input, send_keys, and upload_file actions
+		# but exclude the more complex ones that aren't needed
+		tools = Tools(
+			exclude_actions=[
+				'scroll',
+				'extract',
+				'find_text',
+				'select_dropdown',
+				'dropdown_options',
+				'screenshot',
+				'search',
+				# 'click',  # Keep for code-use
+				# 'input',  # Keep for code-use
+				'switch',
+				# 'send_keys',  # Keep for code-use
+				'close',
+				'go_back',
+				# 'upload_file',  # Keep for code-use
+			]
+		)
 
 	if available_file_paths is None:
 		available_file_paths = []
@@ -224,6 +400,99 @@ def create_namespace(
 		return await evaluate(code, browser_session)
 
 	namespace['evaluate'] = evaluate_wrapper
+
+	# Add get_selector_from_index helper for code_use mode
+	async def get_selector_from_index_wrapper(index: int) -> str:
+		"""
+		Get a JavaScript selector expression for an element by its index.
+
+		AUTOMATICALLY handles Shadow DOM - returns the full traversal path!
+		Just use the returned string directly in your JavaScript code.
+
+		Args:
+			index: The interactive index from the browser state (e.g., [123])
+
+		Returns:
+			str: JavaScript expression to access the element (handles Shadow DOM automatically)
+
+		Examples:
+			Regular element: Returns "document.querySelector('button.submit')"
+			Shadow DOM element: Returns "document.querySelector('my-app').shadowRoot.querySelector('.item')"
+
+		Usage:
+			selector = await get_selector_from_index(123)
+			result = await evaluate(f'({selector})?.textContent')
+		"""
+		from browser_use.dom.utils import generate_css_selector_for_element
+
+		# Get element by index from browser session
+		node = await browser_session.get_element_by_index(index)
+		if node is None:
+			raise ValueError(f'Element index {index} not found in browser state')
+
+		# Build shadow DOM traversal path
+		shadow_path = []
+		current = node.parent_node
+		while current:
+			# Check if this is a shadow root (parent is a shadow host)
+			if current.shadow_root_type is not None:
+				# This node is a shadow host - we need to traverse through it
+				host_selector = generate_css_selector_for_element(current)
+				if host_selector:
+					shadow_path.insert(0, {'type': 'shadow', 'selector': host_selector})
+
+			# Check if this is an iframe
+			if current.tag_name and current.tag_name.lower() == 'iframe':
+				iframe_selector = generate_css_selector_for_element(current)
+				if iframe_selector:
+					shadow_path.insert(0, {'type': 'iframe', 'selector': iframe_selector})
+					logger.warning(
+						f'⚠️ Element [{index}] is inside an iframe. Iframe content requires special handling - regular DOM access won\'t work across iframe boundaries.'
+					)
+
+			current = current.parent_node
+
+		# Generate selector for the target element
+		element_selector = generate_css_selector_for_element(node)
+		if not element_selector:
+			if node.tag_name:
+				element_selector = node.tag_name.lower()
+			else:
+				raise ValueError(f'Could not generate selector for element index {index}')
+
+		# Build the JavaScript access expression
+		if not shadow_path:
+			# Simple case: regular DOM element
+			js_expression = f'document.querySelector({json.dumps(element_selector)})'
+		else:
+			# Complex case: element is inside shadow DOM
+			parts = []
+			for step in shadow_path:
+				if step['type'] == 'shadow':
+					if not parts:
+						# First step from document root
+						parts.append(f'document.querySelector({json.dumps(step["selector"])})')
+					parts.append('shadowRoot')
+				elif step['type'] == 'iframe':
+					# Iframe traversal - this won't work with regular querySelector
+					# We need to warn but still try to provide useful output
+					if not parts:
+						parts.append(f'document.querySelector({json.dumps(step["selector"])})')
+					parts.append('contentDocument')
+
+			# Add final querySelector for the element
+			parts.append(f'querySelector({json.dumps(element_selector)})')
+
+			# Join with dots to create the full expression
+			js_expression = '.'.join(parts)
+
+			# Log helpful info for Shadow DOM
+			logger.info(f'✨ Element [{index}] is in Shadow DOM - auto-generated traversal path')
+			logger.info(f'   JavaScript expression: {js_expression}')
+
+		return js_expression
+
+	namespace['get_selector_from_index'] = get_selector_from_index_wrapper
 
 	# Inject all tools as functions into the namespace
 	# Skip 'evaluate' since we have a custom implementation above
@@ -287,8 +556,11 @@ def create_namespace(
 
 			return action_wrapper
 
+		# Rename 'input' to 'input_text' to avoid shadowing Python's built-in input()
+		namespace_action_name = 'input_text' if action_name == 'input' else action_name
+
 		# Add the wrapper to the namespace
-		namespace[action_name] = make_action_wrapper(action_name, param_model, action_function)
+		namespace[namespace_action_name] = make_action_wrapper(action_name, param_model, action_function)
 
 	return namespace
 

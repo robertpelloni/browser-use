@@ -670,8 +670,6 @@ class DOMTreeSerializer:
 
 		# Skip assigning index to excluded nodes, or ignored by paint order
 		if not node.excluded_by_parent and not node.ignored_by_paint_order:
-			# Regular interactive element assignment (including enhanced compound controls)
-			is_interactive_assign = self._is_interactive_cached(node.original_node)
 			is_visible = node.original_node.snapshot_node and node.original_node.is_visible
 			is_scrollable = node.original_node.is_actually_scrollable
 
@@ -1066,6 +1064,12 @@ class DOMTreeSerializer:
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
 
+				# Add backend node ID notation - [interactive_X] for interactive, [X] for others
+				if node.interactive_index is not None:
+					line += f' [interactive_{node.original_node.backend_node_id}]'
+				else:
+					line += f' [{node.original_node.backend_node_id}]'
+
 				line += ' />'
 
 				# Add scroll information only when we should show it
@@ -1077,11 +1081,11 @@ class DOMTreeSerializer:
 				formatted_text.append(line)
 
 		elif node.original_node.node_type == NodeType.DOCUMENT_FRAGMENT_NODE:
-			# Shadow DOM representation - show clearly to LLM
+			# Shadow DOM representation - show clearly to LLM with usage hint
 			if node.original_node.shadow_root_type and node.original_node.shadow_root_type.lower() == 'closed':
-				formatted_text.append(f'{depth_str}Closed Shadow')
+				formatted_text.append(f'{depth_str}Closed Shadow (get_selector_from_index handles auto)')
 			else:
-				formatted_text.append(f'{depth_str}Open Shadow')
+				formatted_text.append(f'{depth_str}Open Shadow (get_selector_from_index handles auto)')
 
 			next_depth += 1
 

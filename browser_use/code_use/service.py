@@ -97,6 +97,8 @@ class CodeUseAgent:
 		self._last_screenshot: str | None = None  # Track last screenshot (base64)
 		self._consecutive_errors = 0  # Track consecutive errors for auto-termination
 		self._max_consecutive_errors = 5  # Maximum consecutive errors before termination
+		self._last_llm_usage: Any | None = None  # Track last LLM call usage stats
+		self._step_start_time: float = 0.0  # Track step start time for duration calculation
 
 		# Initialize screenshot service for eval tracking
 		self.id = uuid7str()
@@ -129,8 +131,11 @@ class CodeUseAgent:
 			self.browser_session = BrowserSession(browser_profile=self.browser_profile)
 			await self.browser_session.start()
 
-		# Initialize DOM service
-		self.dom_service = DomService(browser_session=self.browser_session)
+		# Initialize DOM service with cross-origin iframe support enabled
+		self.dom_service = DomService(
+			browser_session=self.browser_session,
+			cross_origin_iframes=True,  # Enable for code-use agent to access forms in iframes
+		)
 
 		# Create namespace with all tools
 		self.namespace = create_namespace(
@@ -150,17 +155,77 @@ class CodeUseAgent:
 		self._llm_messages.append(SystemMessage(content=system_prompt))
 		self._llm_messages.append(UserMessage(content=f'Task: {self.task}'))
 
+		# Extract URL from task and navigate if found
+		initial_url = self._extract_url_from_task(self.task)
+		if initial_url:
+			try:
+				logger.info(f'Extracted URL from task, navigating to: {initial_url}')
+				# Use the navigate action from namespace
+				await self.namespace['navigate'](initial_url)
+				# Wait for page load
+				await asyncio.sleep(2)
+
+				# Record this navigation as a cell in the notebook
+				nav_code = f"await navigate('{initial_url}')"
+				cell = self.session.add_cell(source=nav_code)
+				cell.status = ExecutionStatus.SUCCESS
+				cell.execution_count = self.session.increment_execution_count()
+				cell.output = f'Navigated to {initial_url}'
+
+				# Get browser state after navigation for the cell
+				if self.dom_service:
+					try:
+						browser_state_text, _ = await self._get_browser_state()
+						cell.browser_state = browser_state_text
+					except Exception as state_error:
+						logger.debug(f'Failed to capture browser state for initial navigation cell: {state_error}')
+
+			except Exception as e:
+				logger.warning(f'Failed to navigate to extracted URL {initial_url}: {e}')
+				# Record failed navigation as error cell
+				nav_code = f"await navigate('{initial_url}')"
+				cell = self.session.add_cell(source=nav_code)
+				cell.status = ExecutionStatus.ERROR
+				cell.execution_count = self.session.increment_execution_count()
+				cell.error = str(e)
+
+		# Get initial browser state before first LLM call
+		if self.browser_session and self.dom_service:
+			try:
+				browser_state_text, screenshot = await self._get_browser_state()
+				self._last_browser_state_text = browser_state_text
+				self._last_screenshot = screenshot
+			except Exception as e:
+				logger.warning(f'Failed to get initial browser state: {e}')
+
 		# Main execution loop
 		for step in range(self.max_steps):
-			logger.info(f'\n\n\n\nStep {step + 1}/{self.max_steps}')
+			logger.info(f'\n\n\n\n\n\n\nStep {step + 1}/{self.max_steps}')
+
+			# Start timing this step
+			self._step_start_time = datetime.now().timestamp()
 
 			try:
 				# Get code from LLM (this also adds to self._llm_messages)
-				code, full_llm_response = await self._get_code_from_llm()
+				try:
+					python_code, full_llm_response, js_code = await self._get_code_from_llm()
+				except Exception as llm_error:
+					# LLM call failed - count as consecutive error and retry
+					self._consecutive_errors += 1
+					logger.warning(f'LLM call failed (consecutive errors: {self._consecutive_errors}/{self._max_consecutive_errors}), retrying: {llm_error}')
 
-				if not code or code.strip() == '':
+					# Check if we've hit the consecutive error limit
+					if self._consecutive_errors >= self._max_consecutive_errors:
+						logger.error(f'Terminating: {self._max_consecutive_errors} consecutive LLM failures')
+						break
+
+					await asyncio.sleep(1)  # Brief pause before retry
+					continue
+
+				# Check if both codes are empty
+				if (not python_code or python_code.strip() == '') and (not js_code or js_code.strip() == ''):
 					logger.warning('LLM returned empty code')
-					break
+					self._consecutive_errors += 1
 
 				# Check if LLM output multiple code blocks (policy violation)
 				has_multiple_blocks = False
@@ -194,7 +259,7 @@ class CodeUseAgent:
 						)
 						# Add termination message to complete history before breaking
 						await self._add_step_to_complete_history(
-							model_output_code=code,
+							model_output_code=python_code,
 							full_llm_response=f'[Terminated after {self._max_consecutive_errors} consecutive errors]',
 							output=None,
 							error=f'Auto-terminated: {self._max_consecutive_errors} consecutive errors without progress',
@@ -217,7 +282,16 @@ class CodeUseAgent:
 				if error:
 					logger.info(f'Code execution error:\n{error}')
 				if output:
-					logger.info(f'Code output:\n{output}')
+					# Check if this is the final done() output
+					if self._is_task_done():
+						# Show done() output more prominently
+						logger.info(f'✓ Task completed - Final output from done():\n{output[:300] if len(output) > 300 else output}')
+						# Also show files_to_display if they exist in namespace
+						attachments = self.namespace.get('_task_attachments')
+						if attachments:
+							logger.info(f'Files displayed: {", ".join(attachments)}')
+					else:
+						logger.info(f'Code output:\n{output}')
 				if browser_state:
 					# Cap browser state logging to 1000 chars
 					if len(browser_state) > 300:
@@ -230,7 +304,7 @@ class CodeUseAgent:
 
 				# Add step to complete_history for eval system
 				await self._add_step_to_complete_history(
-					model_output_code=code,
+					model_output_code=python_code,
 					full_llm_response=full_llm_response,
 					output=output,
 					error=error,
@@ -247,7 +321,9 @@ class CodeUseAgent:
 					break
 
 				# Add result to LLM messages for next iteration (without browser state)
-				result_message = self._format_execution_result(code, output, error)
+				# Include both JS and Python code in the result message
+				combined_code = f'```js\n{js_code}\n```\n\n```python\n{python_code}\n```' if js_code else python_code
+				result_message = self._format_execution_result(combined_code, output, error, current_step=step + 1)
 				self._llm_messages.append(UserMessage(content=result_message))
 
 			except Exception as e:
@@ -258,6 +334,20 @@ class CodeUseAgent:
 			# Loop completed without break - max_steps reached
 			logger.warning(f'Maximum steps ({self.max_steps}) reached without task completion')
 
+		# Log final summary if task was completed
+		if self._is_task_done():
+			logger.info('\n' + '=' * 60)
+			logger.info('TASK COMPLETED SUCCESSFULLY')
+			logger.info('=' * 60)
+			final_result = self.namespace.get('_task_result')
+			if final_result:
+				logger.info(f'\nFinal Output:\n{final_result}')
+
+			attachments = self.namespace.get('_task_attachments')
+			if attachments:
+				logger.info(f'\nFiles Attached:\n{chr(10).join(attachments)}')
+			logger.info('=' * 60 + '\n')
+
 		# Auto-close browser if keep_alive is False
 		await self.close()
 
@@ -266,11 +356,11 @@ class CodeUseAgent:
 
 		return self.session
 
-	async def _get_code_from_llm(self) -> tuple[str, str]:
-		"""Get Python code from the LLM.
+	async def _get_code_from_llm(self) -> tuple[str, str, str | None]:
+		"""Get code from the LLM (supports both Python and JS blocks).
 
 		Returns:
-			Tuple of (extracted_code, full_llm_response)
+			Tuple of (python_code, full_llm_response, js_code_or_none)
 		"""
 		# Prepare messages for this request
 		# Include browser state as separate message if available (not accumulated in history)
@@ -307,14 +397,19 @@ class CodeUseAgent:
 		# Call LLM with message history (including temporary browser state message)
 		response = await self.llm.ainvoke(messages_to_send)
 
+		# Store usage stats from this LLM call
+		self._last_llm_usage = response.usage
+
 		# Log the LLM's raw output for debugging
 		logger.info(f'LLM Response:\n{response.completion}')
 
 		# Store the full response
 		full_response = response.completion
 
-		# Extract code from response
-		code = response.completion
+		# Extract code blocks from response
+		# Support both single ```python block OR ```js + ```python blocks
+		js_code = None
+		python_code = response.completion
 
 		# Try to extract code from markdown code blocks
 		# IMPORTANT: Only extract the FIRST code block to enforce single-step execution
@@ -335,7 +430,18 @@ class CodeUseAgent:
 			# Extract code between ``` and ```
 			parts = code.split('```')
 			if len(parts) > 1:
-				code = parts[1].strip()
+				python_code = parts[1].split('```')[0].strip()
+
+				# Check if there are multiple python blocks and warn
+				if len(parts) > 2:
+					logger.warning(
+						'⚠️ LLM output contains multiple Python code blocks. Only executing the FIRST one.'
+					)
+		elif '```' in python_code:
+			# Extract code between ``` and ``` (no language specified)
+			parts = python_code.split('```')
+			if len(parts) > 1:
+				python_code = parts[1].strip()
 
 				# Check if there are multiple code blocks and warn
 				if len(parts) > 3:  # More than 3 means more than 1 code block (opening, content, closing = 3 parts)
@@ -347,20 +453,22 @@ class CodeUseAgent:
 		# Add to LLM messages
 		self._llm_messages.append(AssistantMessage(content=response.completion))
 
-		return code, full_response
+		return python_code, full_response, js_code
 
-	async def _execute_code(self, code: str) -> tuple[str | None, str | None, str | None]:
+	async def _execute_code(self, python_code: str, js_code: str | None = None) -> tuple[str | None, str | None, str | None]:
 		"""
-		Execute Python code in the namespace.
+		Execute code (JS first if present, then Python) in the namespace.
 
 		Args:
-			code: The Python code to execute
+			python_code: The Python code to execute
+			js_code: Optional JavaScript code to execute first (result stored in js_result)
 
 		Returns:
 			Tuple of (output, error, browser_state)
 		"""
-		# Create new cell
-		cell = self.session.add_cell(source=code)
+		# Create new cell (store both codes if JS present)
+		cell_source = f'```js\n{js_code}\n```\n\n```python\n{python_code}\n```' if js_code else python_code
+		cell = self.session.add_cell(source=cell_source)
 		cell.status = ExecutionStatus.RUNNING
 		cell.execution_count = self.session.increment_execution_count()
 
@@ -369,6 +477,32 @@ class CodeUseAgent:
 		browser_state = None
 
 		try:
+			# Execute JS code first if present
+			if js_code and js_code.strip():
+				logger.info('Executing JS block first...')
+				try:
+					# Execute JS via evaluate and store result in namespace
+					js_result = await self.namespace['evaluate'](js_code)
+					self.namespace['js_result'] = js_result
+					logger.info(f'JS execution successful, stored in js_result (type: {type(js_result).__name__})')
+				except Exception as js_error:
+					# JS execution failed - return error immediately
+					error = f'JavaScript Error: {str(js_error)}'
+					cell.status = ExecutionStatus.ERROR
+					cell.error = error
+					logger.error(f'JS execution error: {error}')
+
+					# Get browser state after error
+					if self.browser_session and self.dom_service:
+						try:
+							browser_state_text, screenshot = await self._get_browser_state()
+							self._last_browser_state_text = browser_state_text
+							self._last_screenshot = screenshot
+							browser_state = browser_state_text
+						except Exception:
+							pass
+
+					return output, error, browser_state
 			# Capture output
 			import ast
 			import io
@@ -382,10 +516,31 @@ class CodeUseAgent:
 				if 'asyncio' not in self.namespace:
 					self.namespace['asyncio'] = asyncio
 
+				# Skip Python execution if empty
+				if not python_code or python_code.strip() == '':
+					# JS-only execution completed successfully
+					output_value = sys.stdout.getvalue()
+					if output_value:
+						output = output_value
+					cell.status = ExecutionStatus.SUCCESS
+					cell.output = output
+
+					# Get browser state
+					if self.browser_session and self.dom_service:
+						try:
+							browser_state_text, screenshot = await self._get_browser_state()
+							self._last_browser_state_text = browser_state_text
+							self._last_screenshot = screenshot
+							browser_state = browser_state_text
+						except Exception:
+							pass
+
+					return output, error, browser_state
+
 				# Check if code contains await expressions - if so, wrap in async function
 				# This mimics how Jupyter/IPython handles top-level await
 				try:
-					tree = ast.parse(code, mode='exec')
+					tree = ast.parse(python_code, mode='exec')
 					has_await = any(isinstance(node, (ast.Await, ast.AsyncWith, ast.AsyncFor)) for node in ast.walk(tree))
 				except SyntaxError:
 					# If parse fails, let exec handle the error
@@ -396,11 +551,14 @@ class CodeUseAgent:
 					# To make variables persist naturally (like Jupyter without needing 'global'):
 					# 1. Extract all assigned variable names from the code
 					# 2. Inject 'global' declarations for variables that already exist in namespace
-					# 3. Return locals() so we can update namespace with new variables
+					# 3. Extract user's explicit global declarations and pre-define those vars
+					# 4. Return locals() so we can update namespace with new variables
 
-					# Find all variable names being assigned (to inject global declarations)
+					# Find all variable names being assigned + user's explicit globals
 					try:
 						assigned_names = set()
+						user_global_names = set()
+
 						for node in ast.walk(tree):
 							if isinstance(node, ast.Assign):
 								for target in node.targets:
@@ -411,6 +569,15 @@ class CodeUseAgent:
 							elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
 								if hasattr(node, 'target') and isinstance(node.target, ast.Name):
 									assigned_names.add(node.target.id)
+							elif isinstance(node, ast.Global):
+								# Track user's explicit global declarations
+								user_global_names.update(node.names)
+
+						# Pre-define any user-declared globals that don't exist yet
+						# This prevents NameError when user writes "global foo" before "foo = ..."
+						for name in user_global_names:
+							if name not in self.namespace:
+								self.namespace[name] = None
 
 						# Filter to only existing namespace vars (like Jupyter does)
 						existing_vars = {name for name in assigned_names if name in self.namespace}
@@ -423,7 +590,7 @@ class CodeUseAgent:
 						vars_str = ', '.join(sorted(existing_vars))
 						global_decl = f'    global {vars_str}\n'
 
-					indented_code = '\n'.join('    ' + line if line.strip() else line for line in code.split('\n'))
+					indented_code = '\n'.join('    ' + line if line.strip() else line for line in python_code.split('\n'))
 					wrapped_code = f"""async def __code_exec__():
 {global_decl}{indented_code}
     # Return locals so we can update the namespace
@@ -452,7 +619,7 @@ __code_exec_coro__ = __code_exec__()
 				else:
 					# No await - execute directly at module level for natural variable scoping
 					# This means x = x + 10 will work without needing 'global x'
-					compiled_code = compile(code, '<code>', 'exec')
+					compiled_code = compile(python_code, '<code>', 'exec')
 					exec(compiled_code, self.namespace, self.namespace)
 
 				# Get output
@@ -462,6 +629,9 @@ __code_exec_coro__ = __code_exec__()
 
 			finally:
 				sys.stdout = old_stdout
+
+			# Wait 2 seconds for page to stabilize after code execution
+			await asyncio.sleep(0.5)
 
 			# Get browser state after execution
 			if self.browser_session and self.dom_service:
@@ -494,22 +664,8 @@ __code_exec_coro__ = __code_exec__()
 					if 0 < e.lineno <= len(lines):
 						error += f'\n{lines[e.lineno - 1]}'
 			else:
-				# For other errors, only include the last line of the error message
-				# to keep feedback concise and actionable
-				error_str = str(e)
-				if error_str:
-					# Extract just the last meaningful line from multi-line errors
-					# Split by newlines and take the last non-empty line
-					lines = [line.strip() for line in error_str.split('\n') if line.strip()]
-					if lines:
-						# Take just the last line
-						error = f'{type(e).__name__}: {lines[-1]}'
-					else:
-						error = f'{type(e).__name__}: {error_str}'
-				else:
-					# If no error message, use a generic one
-					error = f'{type(e).__name__} occurred'
-
+				error = f'{type(e).__name__}: {str(e)}'
+				
 			cell.status = ExecutionStatus.ERROR
 			cell.error = error
 			logger.error(f'Code execution error: {error}')
@@ -547,7 +703,7 @@ __code_exec_coro__ = __code_exec__()
 			dom_html = dom_state.llm_representation()
 
 			# Format with URL and title header
-			lines = ['## Browser State']
+			lines.append('## Browser State')
 			lines.append(f'**URL:** {state.url}')
 			lines.append(f'**Title:** {state.title}')
 			lines.append('')
@@ -570,11 +726,16 @@ __code_exec_coro__ = __code_exec__()
 			logger.error(f'Failed to get browser state: {e}')
 			return f'Error getting browser state: {e}', None
 
-	def _format_execution_result(self, code: str, output: str | None, error: str | None) -> str:
+		browser_state_text = '\n'.join(lines)
+		return browser_state_text, screenshot
+
+	def _format_execution_result(self, code: str, output: str | None, error: str | None, current_step: int | None = None) -> str:
 		"""Format the execution result for the LLM (without browser state)."""
 		result = []
 		if error:
 			result.append(f'Error: {error}')
+
+		
 
 		if output:
 			# Truncate output if too long
@@ -599,6 +760,44 @@ __code_exec_coro__ = __code_exec__()
 		"""Check if the task is marked as done in the namespace."""
 		# Check if 'done' was called by looking for a special marker in namespace
 		return self.namespace.get('_task_done', False)
+
+	def _extract_url_from_task(self, task: str) -> str | None:
+		"""Extract URL from task string using naive pattern matching."""
+		import re
+
+		# Remove email addresses from task before looking for URLs
+		task_without_emails = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', '', task)
+
+		# Look for common URL patterns
+		patterns = [
+			r'https?://[^\s<>"\']+',  # Full URLs with http/https
+			r'(?:www\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}(?:/[^\s<>"\']*)?',  # Domain names with subdomains and optional paths
+		]
+
+		found_urls = []
+		for pattern in patterns:
+			matches = re.finditer(pattern, task_without_emails)
+			for match in matches:
+				url = match.group(0)
+
+				# Remove trailing punctuation that's not part of URLs
+				url = re.sub(r'[.,;:!?()\[\]]+$', '', url)
+				# Add https:// if missing
+				if not url.startswith(('http://', 'https://')):
+					url = 'https://' + url
+				found_urls.append(url)
+
+		unique_urls = list(set(found_urls))
+		# If multiple URLs found, skip auto-navigation to avoid ambiguity
+		if len(unique_urls) > 1:
+			logger.debug(f'Multiple URLs found ({len(found_urls)}), skipping auto-navigation to avoid ambiguity')
+			return None
+
+		# If exactly one URL found, return it
+		if len(unique_urls) == 1:
+			return unique_urls[0]
+
+		return None
 
 	async def _capture_screenshot(self, step_number: int) -> str | None:
 		"""Capture and store screenshot for eval tracking."""
@@ -661,12 +860,12 @@ __code_exec_coro__ = __code_exec__()
 		}
 
 		# Create metadata entry (eval system uses this for token counting and timing)
-		# CodeUseAgent doesn't track these yet, so provide empty/null values
+		step_end_time = datetime.now().timestamp()
 		metadata_entry = {
-			'input_tokens': None,  # Token counting not implemented in CodeUseAgent yet
-			'output_tokens': None,
-			'step_start_time': None,  # Timing not implemented yet
-			'step_end_time': None,
+			'input_tokens': self._last_llm_usage.prompt_tokens if self._last_llm_usage else None,
+			'output_tokens': self._last_llm_usage.completion_tokens if self._last_llm_usage else None,
+			'step_start_time': self._step_start_time,
+			'step_end_time': step_end_time,
 		}
 
 		# Create history entry matching eval system format

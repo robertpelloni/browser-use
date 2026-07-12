@@ -114,6 +114,38 @@ class DOMEvalSerializer:
 	"""Ultra-concise DOM serializer for quick LLM query writing."""
 
 	@staticmethod
+	def _detect_pagination(node: SimplifiedNode | None) -> str | None:
+		"""Detect pagination indicators and return concise note if found."""
+		if not node:
+			return None
+
+		def search_pagination(n: SimplifiedNode) -> bool:
+			if n.original_node.node_type == NodeType.ELEMENT_NODE:
+				text = n.original_node.get_all_children_text().lower()
+				attrs = n.original_node.attributes or {}
+				tag = n.original_node.tag_name.lower()
+
+				# Check for pagination patterns
+				if any([
+					'next' in text and 'page' in text,
+					'prev' in text and 'page' in text,
+					'load more' in text,
+					'show more' in text,
+					any('pagination' in str(v).lower() for v in attrs.values()),
+					tag == 'nav' and 'page' in text,
+				]):
+					return True
+
+			for child in n.children:
+				if search_pagination(child):
+					return True
+			return False
+
+		if search_pagination(node):
+			return 'Pagination available'
+		return None
+
+	@staticmethod
 	def serialize_tree(node: SimplifiedNode | None, include_attributes: list[str], depth: int = 0) -> str:
 		"""
 		Serialize complete DOM tree structure for LLM understanding.
@@ -126,6 +158,11 @@ class DOMEvalSerializer:
 		"""
 		if not node:
 			return ''
+
+		# Detect pagination at root level
+		pagination_note = None
+		if depth == 0:
+			pagination_note = DOMEvalSerializer._detect_pagination(node)
 
 		# Skip excluded nodes but process children
 		if hasattr(node, 'excluded_by_parent') and node.excluded_by_parent:
@@ -222,12 +259,18 @@ class DOMEvalSerializer:
 			pass
 
 		elif node.original_node.node_type == NodeType.DOCUMENT_FRAGMENT_NODE:
-			# Shadow DOM - just show children directly with minimal marker
+			# Shadow DOM - mark clearly for agent awareness
 			if node.children:
-				formatted_text.append(f'{depth_str}#shadow')
+				# Determine if open or closed shadow root
+				shadow_type = 'open' if node.original_node.shadow_root_type == 'open' else 'closed'
+				formatted_text.append(f'{depth_str}#shadow-{shadow_type} (use get_selector_from_index - handles Shadow DOM auto)')
 				children_text = DOMEvalSerializer._serialize_children(node, include_attributes, depth + 1)
 				if children_text:
 					formatted_text.append(children_text)
+
+		# Prepend pagination note if detected at root level
+		if pagination_note and depth == 0:
+			formatted_text.insert(0, pagination_note)
 
 		return '\n'.join(formatted_text)
 
@@ -302,8 +345,15 @@ class DOMEvalSerializer:
 	def _build_compact_attributes(node: EnhancedDOMTreeNode) -> str:
 		"""Build ultra-compact attributes string with only key attributes."""
 		attrs = []
+		attributes_to_include = {}
 
-		# Prioritize attributes that help with query writing
+		# Add accessible name FIRST (gold semantic identifier from AX tree)
+		if node.ax_node and node.ax_node.name:
+			name = node.ax_node.name.strip()
+			if name and len(name) > 2:
+				attributes_to_include['ax-name'] = cap_text_length(name, 30)
+
+		# Collect HTML attributes
 		if node.attributes:
 			for attr in EVAL_KEY_ATTRIBUTES:
 				if attr in node.attributes:
@@ -361,7 +411,7 @@ class DOMEvalSerializer:
 			return ''
 
 		combined = ' '.join(text_parts)
-		return cap_text_length(combined, 80)
+		return cap_text_length(combined, 20)
 
 	@staticmethod
 	def _serialize_iframe(node: SimplifiedNode, include_attributes: list[str], depth: int) -> str:
