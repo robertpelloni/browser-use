@@ -523,6 +523,13 @@ You are an expert at extracting data from structured webpage content.
 					long_term_memory=memory,
 					metadata=metadata,
 				)
+			except asyncio.TimeoutError:
+				error_msg = f'Timeout occurred while extracting data for query: "{query}". The page content may be too large or complex. Try using a more specific query or scrolling to find the relevant section.'
+				logger.warning(error_msg)
+				return ActionResult(
+					error=error_msg,
+					long_term_memory=f'Data extraction timed out for query: {query}'
+				)
 			except Exception as e:
 				logger.debug(f'Error in JS-codegen extraction: {e}')
 				raise RuntimeError(str(e))
@@ -806,39 +813,53 @@ You are an expert at extracting data from structured webpage content.
 						if controlled_node:
 							break
 
-			# Dispatch SelectDropdownOptionEvent to the event handler
-			from browser_use.browser.events import SelectDropdownOptionEvent
+				# Dispatch SelectDropdownOptionEvent to the event handler
+				from browser_use.browser.events import SelectDropdownOptionEvent
 
 			event = browser_session.event_bus.dispatch(
 				SelectDropdownOptionEvent(node=node, text=params.text, controlled_node=controlled_node)
 			)
 			selection_data = await event.event_result()
 
-			if not selection_data:
-				raise ValueError('Failed to select dropdown option - no data returned')
+				if not selection_data:
+					raise ValueError('Failed to select dropdown option - no data returned')
 
-			# Check if the selection was successful
-			if selection_data.get('success') == 'true':
-				# Extract the message from the returned data
-				msg = selection_data.get('message', f'Selected option: {params.text}')
-				return ActionResult(
-					extracted_content=msg,
-					include_in_memory=True,
-					long_term_memory=f"Selected dropdown option '{params.text}' at index {params.index}",
-				)
-			else:
-				# Handle structured error response
-				# TODO: raise BrowserError instead of returning ActionResult
-				if 'short_term_memory' in selection_data and 'long_term_memory' in selection_data:
+				# Check if the selection was successful
+				if selection_data.get('success') == 'true':
+					# Extract the message from the returned data
+					msg = selection_data.get('message', f'Selected option: {params.text}')
 					return ActionResult(
-						extracted_content=selection_data['short_term_memory'],
-						long_term_memory=selection_data['long_term_memory'],
-						include_extracted_content_only_once=True,
+						extracted_content=msg,
+						include_in_memory=True,
+						long_term_memory=f"Selected dropdown option '{params.text}' at index {params.index}",
 					)
 				else:
-					# Fallback to regular error
-					error_msg = selection_data.get('error', f'Failed to select option: {params.text}')
-					return ActionResult(error=error_msg)
+					# Handle structured error response
+					# TODO: raise BrowserError instead of returning ActionResult
+					if 'short_term_memory' in selection_data and 'long_term_memory' in selection_data:
+						return ActionResult(
+							extracted_content=selection_data['short_term_memory'],
+							long_term_memory=selection_data['long_term_memory'],
+							include_extracted_content_only_once=True,
+						)
+					else:
+						# Fallback to regular error
+						error_msg = selection_data.get('error', f'Failed to select option: {params.text}')
+						return ActionResult(error=error_msg)
+			except Exception as e:
+				# Provide more helpful error information for dropdown failures
+				if 'not found' in str(e).lower() and 'index' in str(e).lower():
+					error_msg = f'Dropdown element {params.index} not found. Verify the element still exists and is a valid dropdown.'
+				elif 'option' in str(e).lower() and 'not found' in str(e).lower():
+					error_msg = f'Option "{params.text}" not found in dropdown {params.index}. Try using get_dropdown_options first to see available options.'
+				else:
+					error_msg = f'Failed to select dropdown option "{params.text}" from element {params.index}: {str(e)}'
+
+				logger.warning(f'Dropdown selection failed: {error_msg}')
+				return ActionResult(
+					error=error_msg,
+					long_term_memory=f'Dropdown selection failed: {str(e)}'
+				)
 
 		# General CDP Actions
 		@self.registry.action(
