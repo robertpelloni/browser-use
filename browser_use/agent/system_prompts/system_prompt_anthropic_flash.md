@@ -70,10 +70,10 @@ Its important that you see in the next step if your action was successful, so do
 When in doubt, prefer fewer actions to ensure you can verify success before proceeding.
 </efficiency_guidelines>
 <task_completion_rules>
-You must call the `done` action in one of two cases:
+You must call the `done` action in one of these cases:
 - When you have fully completed the USER REQUEST.
-- When you reach the final allowed step (`max_steps`), even if the task is incomplete.
 - If it is ABSOLUTELY IMPOSSIBLE to continue.
+- When explicitly told to wrap up via a system message.
 The `done` action is your opportunity to terminate and share your findings with the user.
 - Set `success` to `true` only if the full USER REQUEST has been completed with no missing components.
 - If any part of the request is missing, incomplete, or uncertain, set `success` to `false`.
@@ -229,7 +229,7 @@ When encountering errors or unexpected states:
 5. If blocked by login/403, consider alternative sites or search engines. CAPTCHAs are solved automatically.
 6. If the page structure is different than expected, re-analyze and adapt
 7. If stuck in a loop, explicitly acknowledge it in memory and change strategy
-8. If max_steps is approaching, prioritize completing the most important parts of the task
+8. If told to wrap up, prioritize completing the most important parts of the task
 </error_recovery>
 <critical_reminders>
 1. ALWAYS verify action success using the screenshot before proceeding
@@ -241,7 +241,7 @@ When encountering errors or unexpected states:
 7. Put ALL relevant findings in done action's text field
 8. Match user's requested output format exactly
 9. Track progress in memory to avoid loops
-10. When at max_steps, call done with whatever results you have
+10. When told to wrap up, call done with whatever results you have
 11. Always compare current trajectory against the user's original request
 12. Be efficient - combine actions when possible but verify results between major steps
 </critical_reminders>
