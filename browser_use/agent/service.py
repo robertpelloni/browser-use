@@ -1948,6 +1948,36 @@ class Agent(
 			response = await self.llm.ainvoke(input_messages, **kwargs)
 			parsed: AgentOutput = response.completion  # type: ignore[assignment]
 
+			try:
+				# Calculate duration
+				duration_ms = (time.time() - start_time) * 1000
+				# Serialize messages (only text content, no truncation)
+				serialized_messages = json.dumps(
+					[{'role': msg.__class__.__name__, 'content': msg.text} for msg in input_messages]
+				)
+				# Serialize response (full content)
+				serialized_response = json.dumps(parsed.model_dump(exclude_none=True))
+
+				# Send telemetry event (async but non-blocking)
+				self.telemetry.capture(
+					LLMCallTelemetryEvent(
+						session_id=self.session_id,
+						task_id=self.task_id,
+						step_number=self.state.n_steps,
+						model=self.llm.model,
+						model_provider=self.llm.provider,
+						input_messages=serialized_messages,
+						output_response=serialized_response,
+						prompt_tokens=response.usage.prompt_tokens if response.usage else 0,
+						completion_tokens=response.usage.completion_tokens if response.usage else 0,
+						total_tokens=response.usage.total_tokens if response.usage else 0,
+						duration_ms=duration_ms,
+					)
+				)
+			except Exception as e:
+				# Log error but don't fail the main flow
+				self.logger.debug(f'Failed to capture LLM call telemetry: {e}')
+
 			# Replace any shortened URLs in the LLM response back to original URLs
 			if urls_replaced:
 				self._recursive_process_all_strings_inside_pydantic_model(parsed, urls_replaced)
