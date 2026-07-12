@@ -216,7 +216,9 @@ class CodeUseAgent:
 				except Exception as llm_error:
 					# LLM call failed - count as consecutive error and retry
 					self._consecutive_errors += 1
-					logger.warning(f'LLM call failed (consecutive errors: {self._consecutive_errors}/{self._max_consecutive_errors}), retrying: {llm_error}')
+					logger.warning(
+						f'LLM call failed (consecutive errors: {self._consecutive_errors}/{self._max_consecutive_errors}), retrying: {llm_error}'
+					)
 
 					# Check if we've hit the consecutive error limit
 					if self._consecutive_errors >= self._max_consecutive_errors:
@@ -431,6 +433,7 @@ class CodeUseAgent:
 						'The agent should output ONE code block per step.'
 					)
 		elif '```' in code:
+			logger.warning('⚠️ Model output markdown fences (policy violation). Extracting code as fallback.')
 			# Extract code between ``` and ```
 			parts = code.split('```')
 			if len(parts) > 1:

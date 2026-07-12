@@ -24,7 +24,6 @@ Navigate the browser to a URL. (For search use duckduckgo.com)
 ```python
 await navigate('https://example.com/products')
 await asyncio.sleep(2)
-```
 
 ### `evaluate(js_code: str)`
 
