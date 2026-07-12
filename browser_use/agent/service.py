@@ -3174,6 +3174,10 @@ class Agent(
 			self.logger.error(f'Error getting cached selector map: {e}')
 			cached_selector_map = {}
 
+		# Separate subagent actions from other actions for parallel execution
+		subagent_actions = []
+		other_actions = []
+
 		for i, action in enumerate(actions):
 			# Get action name from the action model BEFORE try block to ensure it's always available in except
 			action_data = action.model_dump(exclude_unset=True)
