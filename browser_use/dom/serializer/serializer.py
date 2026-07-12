@@ -470,7 +470,7 @@ class DOMTreeSerializer:
 			import time
 
 			start_time = time.time()
-			result = ClickableElementDetector.is_interactive(node)
+			result = ClickableElementDetector.is_interactive(node, self.custom_interactive_selectors)
 			end_time = time.time()
 
 			if 'clickable_detection_time' not in self.timing_info:
