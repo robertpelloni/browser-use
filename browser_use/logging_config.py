@@ -309,12 +309,15 @@ def setup_log_pipes(session_id: str, base_dir: str | None = None):
 
 	# CDP logs
 	cdp_handler = FIFOHandler(str(pipe_dir / 'cdp.pipe'))
-	cdp_handler.setLevel(logging.DEBUG)
+	# Respect CDP warning logging setting for pipe logs too
+	cdp_warning_enabled = CONFIG.CDP_USE_WARNING_LOGGING
+	cdp_pipe_level = logging.DEBUG if cdp_warning_enabled else logging.ERROR
+	cdp_handler.setLevel(cdp_pipe_level)
 	cdp_handler.setFormatter(logging.Formatter('%(levelname)-8s [%(name)s] %(message)s'))
 	for name in ['websockets.client', 'cdp_use.client']:
 		logger = logging.getLogger(name)
 		logger.addHandler(cdp_handler)
-		logger.setLevel(logging.DEBUG)
+		logger.setLevel(cdp_pipe_level)
 		logger.propagate = True
 
 	# Event logs
