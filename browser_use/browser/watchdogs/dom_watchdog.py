@@ -11,6 +11,7 @@ from browser_use.browser.events import (
 	TabCreatedEvent,
 )
 from browser_use.browser.watchdog_base import BaseWatchdog
+from browser_use.browser.connection_health import ConnectionHealthMonitor
 from browser_use.dom.service import DomService
 from browser_use.dom.views import (
 	EnhancedDOMTreeNode,
@@ -41,6 +42,16 @@ class DOMWatchdog(BaseWatchdog):
 
 	# Internal DOM service
 	_dom_service: DomService | None = None
+	
+	# Connection health monitoring
+	_connection_health_monitor: ConnectionHealthMonitor | None = None
+	
+	@property
+	def connection_health_monitor(self) -> ConnectionHealthMonitor:
+		"""Get or create the connection health monitor."""
+		if self._connection_health_monitor is None:
+			self._connection_health_monitor = ConnectionHealthMonitor(self.browser_session)
+		return self._connection_health_monitor
 
 	# Network tracking - maps request_id to (url, start_time, method, resource_type)
 	_pending_requests: dict[str, tuple[str, float, str, str | None]] = {}
@@ -839,6 +850,31 @@ class DOMWatchdog(BaseWatchdog):
 		self.current_dom_state = None
 		self.enhanced_dom_tree = None
 		# Keep the DOM service instance to reuse its CDP client connection
+
+	def _create_fallback_dom_state(self, error_context: str) -> 'SerializedDOMState':
+		"""Create a minimal fallback DOM state when CDP connection fails.
+		
+		This provides a basic working state that allows the agent to continue
+		functioning even when CDP requests are completely broken.
+		
+		Args:
+			error_context: Error message describing what went wrong
+			
+		Returns:
+			Minimal SerializedDOMState with empty selector map
+		"""
+		from browser_use.dom.views import SerializedDOMState
+		
+		self.logger.debug(f'🛡️ Creating fallback DOM state due to: {error_context}')
+		
+		# Create absolutely minimal state - no elements, no DOM tree
+		# This will force the agent to rely on screenshot analysis only
+		fallback_state = SerializedDOMState(_root=None, selector_map={})
+		
+		# Clear any cached state since CDP is broken
+		self.clear_cache()
+		
+		return fallback_state
 
 	def is_file_input(self, element: EnhancedDOMTreeNode) -> bool:
 		"""Check if element is a file input."""

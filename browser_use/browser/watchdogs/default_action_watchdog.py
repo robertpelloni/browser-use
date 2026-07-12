@@ -24,6 +24,7 @@ from browser_use.browser.events import (
 )
 from browser_use.browser.views import BrowserError, URLNotAllowedError
 from browser_use.browser.watchdog_base import BaseWatchdog
+from browser_use.browser.connection_health import ConnectionHealthMonitor
 from browser_use.dom.service import EnhancedDOMTreeNode
 from browser_use.observability import observe_debug
 
@@ -40,6 +41,17 @@ UploadFileEvent.model_rebuild()
 
 class DefaultActionWatchdog(BaseWatchdog):
 	"""Handles default browser actions like click, type, and scroll using CDP."""
+	
+	def __init__(self, *args, **kwargs):
+		super().__init__(*args, **kwargs)
+		self._connection_health_monitor = None
+	
+	@property
+	def connection_health_monitor(self) -> ConnectionHealthMonitor:
+		"""Get or create the connection health monitor."""
+		if self._connection_health_monitor is None:
+			self._connection_health_monitor = ConnectionHealthMonitor(self.browser_session)
+		return self._connection_health_monitor
 
 	async def _execute_click_with_download_detection(
 		self,
@@ -342,6 +354,23 @@ class DefaultActionWatchdog(BaseWatchdog):
 				error_msg = 'Cannot execute click: browser session is corrupted (target_id=None). Session may have crashed.'
 				self.logger.error(f'{error_msg}')
 				raise BrowserError(error_msg)
+			
+			# Check connection health before attempting click
+			health_monitor = self.connection_health_monitor
+			if health_monitor.should_check_connection_before_action():
+				self.logger.debug('🔍 Checking connection health before click action...')
+				
+				is_broken = await health_monitor.is_connection_broken()
+				if is_broken:
+					self.logger.warning('🚨 Connection appears broken, attempting recovery...')
+					recovery_success = await health_monitor.attempt_connection_recovery()
+					
+					if not recovery_success:
+						error_msg = 'Cannot execute click: CDP connection is broken and recovery failed'
+						self.logger.error(f'❌ {error_msg}')
+						raise BrowserError(error_msg)
+					else:
+						self.logger.info('✅ Connection recovery successful, proceeding with click')
 
 			# Use the provided node
 			element_node = event.node
@@ -747,8 +776,36 @@ class DefaultActionWatchdog(BaseWatchdog):
 				# Return error dict instead of raising to avoid ERROR logs
 				return {'validation_error': msg}
 
-			# Get CDP client
-			cdp_session = await self.browser_session.cdp_client_for_node(element_node)
+			# Get CDP client with timeout protection
+			try:
+				cdp_session = await asyncio.wait_for(
+					self.browser_session.cdp_client_for_node(element_node),
+					timeout=5.0
+				)
+			except asyncio.TimeoutError:
+				self.logger.warning('⏱️ CDP client creation timed out for click operation')
+				
+				# Mark this as a connection failure for health monitoring
+				health_monitor = self.connection_health_monitor
+				health_monitor.consecutive_failures += 1
+				
+				# Try connection recovery before giving up
+				self.logger.info('🔧 Attempting connection recovery after CDP timeout...')
+				recovery_success = await health_monitor.attempt_connection_recovery()
+				
+				if recovery_success:
+					# Retry CDP client creation after recovery
+					try:
+						cdp_session = await asyncio.wait_for(
+							self.browser_session.cdp_client_for_node(element_node),
+							timeout=3.0
+						)
+						self.logger.info('✅ CDP client creation successful after recovery')
+					except Exception as retry_error:
+						self.logger.error(f'❌ CDP client creation failed even after recovery: {retry_error}')
+						raise Exception('CDP session creation timed out - browser may be unresponsive')
+				else:
+					raise Exception('CDP session creation timed out - browser may be unresponsive')
 
 			# Get the correct session ID for the element's frame
 			session_id = cdp_session.session_id
@@ -927,14 +984,17 @@ class DefaultActionWatchdog(BaseWatchdog):
 			# Perform the click using CDP (element is not occluded)
 			try:
 				self.logger.debug(f'👆 Dragging mouse over element before clicking x: {center_x}px y: {center_y}px ...')
-				# Move mouse to element
-				await cdp_session.cdp_client.send.Input.dispatchMouseEvent(
-					params={
-						'type': 'mouseMoved',
-						'x': center_x,
-						'y': center_y,
-					},
-					session_id=session_id,
+				# Move mouse to element with timeout
+				await asyncio.wait_for(
+					cdp_session.cdp_client.send.Input.dispatchMouseEvent(
+						params={
+							'type': 'mouseMoved',
+							'x': center_x,
+							'y': center_y,
+						},
+						session_id=session_id,
+					),
+					timeout=2.0
 				)
 				await asyncio.sleep(0.05)
 
@@ -1019,25 +1079,35 @@ class DefaultActionWatchdog(BaseWatchdog):
 				# Return coordinates as dict for metadata
 				return {'click_x': center_x, 'click_y': center_y}
 
-			except Exception as e:
-				self.logger.warning(f'CDP click failed: {type(e).__name__}: {e}')
-				# Fall back to JavaScript click via CDP
+			except (asyncio.TimeoutError, Exception) as e:
+				if isinstance(e, asyncio.TimeoutError):
+					self.logger.warning('⏱️ CDP click operation timed out, falling back to JavaScript click')
+				else:
+					self.logger.warning(f'CDP click failed: {type(e).__name__}: {e}')
+				
+				# Fall back to JavaScript click via CDP with timeout
 				try:
-					result = await cdp_session.cdp_client.send.DOM.resolveNode(
-						params={'backendNodeId': backend_node_id},
-						session_id=session_id,
+					result = await asyncio.wait_for(
+						cdp_session.cdp_client.send.DOM.resolveNode(
+							params={'backendNodeId': backend_node_id},
+							session_id=session_id,
+						),
+						timeout=3.0
 					)
 					assert 'object' in result and 'objectId' in result['object'], (
 						'Failed to find DOM element based on backendNodeId, maybe page content changed?'
 					)
 					object_id = result['object']['objectId']
 
-					await cdp_session.cdp_client.send.Runtime.callFunctionOn(
-						params={
-							'functionDeclaration': 'function() { this.click(); }',
-							'objectId': object_id,
-						},
-						session_id=session_id,
+					await asyncio.wait_for(
+						cdp_session.cdp_client.send.Runtime.callFunctionOn(
+							params={
+								'functionDeclaration': 'function() { this.click(); }',
+								'objectId': object_id,
+							},
+							session_id=session_id,
+						),
+						timeout=3.0
 					)
 
 					# Small delay for dialog dismissal

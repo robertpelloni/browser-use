@@ -403,15 +403,37 @@ class DomService:
 		return {'nodes': merged_nodes}
 
 	async def _get_all_trees(self, target_id: TargetID) -> TargetAllTrees:
-		cdp_session = await self.browser_session.get_or_create_cdp_session(target_id=target_id, focus=False)
-
-		# Wait for the page to be ready first
+		# Add timeout protection for CDP session creation and initial calls
 		try:
-			ready_state = await cdp_session.cdp_client.send.Runtime.evaluate(
-				params={'expression': 'document.readyState'}, session_id=cdp_session.session_id
+			# Timeout on CDP session creation to prevent hanging
+			cdp_session = await asyncio.wait_for(
+				self.browser_session.get_or_create_cdp_session(target_id=target_id, focus=False),
+				timeout=5.0
 			)
-		except Exception as e:
-			pass  # Page might not be ready yet
+		except asyncio.TimeoutError:
+			self.logger.warning(f'CDP session creation timed out for target {target_id[-4:]}, attempting reset')
+			# Try CDP reset and retry once
+			try:
+				await self._reset_cdp_connection(target_id)
+				cdp_session = await asyncio.wait_for(
+					self.browser_session.get_or_create_cdp_session(target_id=target_id, focus=False),
+					timeout=3.0
+				)
+				self.logger.info('CDP session creation successful after reset')
+			except Exception as reset_error:
+				self.logger.error(f'CDP session creation failed even after reset: {reset_error}')
+				raise TimeoutError(f'CDP session creation failed for target {target_id}')
+
+		# Wait for the page to be ready first with timeout protection
+		try:
+			ready_state = await asyncio.wait_for(
+				cdp_session.cdp_client.send.Runtime.evaluate(
+					params={'expression': 'document.readyState'}, session_id=cdp_session.session_id
+				),
+				timeout=3.0
+			)
+		except (Exception, asyncio.TimeoutError) as e:
+			self.logger.debug(f'Page readiness check failed or timed out: {e}, continuing anyway')
 		# DEBUG: Log before capturing snapshot
 		self.logger.debug(f'🔍 DEBUG: Capturing DOM snapshot for target {target_id}')
 
@@ -419,31 +441,35 @@ class DomService:
 		start_iframe_scroll = time.time()
 		iframe_scroll_positions = {}
 		try:
-			scroll_result = await cdp_session.cdp_client.send.Runtime.evaluate(
-				params={
-					'expression': """
-					(() => {
-						const scrollData = {};
-						const iframes = document.querySelectorAll('iframe');
-						iframes.forEach((iframe, index) => {
-							try {
-								const doc = iframe.contentDocument || iframe.contentWindow.document;
-								if (doc) {
-									scrollData[index] = {
-										scrollTop: doc.documentElement.scrollTop || doc.body.scrollTop || 0,
-										scrollLeft: doc.documentElement.scrollLeft || doc.body.scrollLeft || 0
-									};
+			# Add timeout to iframe scroll position detection
+			scroll_result = await asyncio.wait_for(
+				cdp_session.cdp_client.send.Runtime.evaluate(
+					params={
+						'expression': """
+						(() => {
+							const scrollData = {};
+							const iframes = document.querySelectorAll('iframe');
+							iframes.forEach((iframe, index) => {
+								try {
+									const doc = iframe.contentDocument || iframe.contentWindow.document;
+									if (doc) {
+										scrollData[index] = {
+											scrollTop: doc.documentElement.scrollTop || doc.body.scrollTop || 0,
+											scrollLeft: doc.documentElement.scrollLeft || doc.body.scrollLeft || 0
+										};
+									}
+								} catch (e) {
+									// Cross-origin iframe, can't access
 								}
-							} catch (e) {
-								// Cross-origin iframe, can't access
-							}
-						});
-						return scrollData;
-					})()
-					""",
-					'returnByValue': True,
-				},
-				session_id=cdp_session.session_id,
+							});
+							return scrollData;
+						})()
+						""",
+						'returnByValue': True,
+					},
+					session_id=cdp_session.session_id,
+				),
+				timeout=3.0
 			)
 			if scroll_result and 'result' in scroll_result and 'value' in scroll_result['result']:
 				iframe_scroll_positions = scroll_result['result']['value']
@@ -629,9 +655,30 @@ class DomService:
 				self.logger.warning(f'CDP request {key} timed out')
 				failed.append(key)
 
-		# If any required tasks failed, raise an exception
+		# If any required tasks failed, attempt CDP connection reset
 		if failed:
-			raise TimeoutError(f'CDP requests failed or timed out: {", ".join(failed)}')
+			# Check if we have multiple failures indicating potential CDP connection issue
+			if len(failed) >= 3:
+				self.logger.warning(f'Multiple CDP requests failed ({len(failed)}/{len(tasks)}), attempting CDP session reset...')
+				try:
+					# Try to reset the CDP connection
+					await self._reset_cdp_connection(target_id)
+					
+					# Retry all failed requests once more with fresh session
+					retry_results = await self._retry_cdp_requests_after_reset(target_id, failed)
+					
+					# Merge successful retry results
+					for key, result in retry_results.items():
+						results[key] = result
+						failed.remove(key)
+						
+					self.logger.info(f'CDP session reset successful, recovered {len(retry_results)} requests')
+				except Exception as reset_error:
+					self.logger.error(f'CDP session reset failed: {reset_error}')
+			
+			# If still have failures after reset attempt, raise exception
+			if failed:
+				raise TimeoutError(f'CDP requests failed or timed out: {", ".join(failed)}')
 
 		snapshot = results['snapshot']
 		dom_tree = results['dom_tree']
