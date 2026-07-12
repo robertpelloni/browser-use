@@ -9,7 +9,7 @@ from browser_use.observability import observe_debug
 from browser_use.utils import is_new_tab_page, sanitize_surrogates
 
 if TYPE_CHECKING:
-	from browser_use.agent.views import AgentStepInfo
+	from browser_use.agent.views import ActionResult, AgentOutput, AgentStepInfo
 	from browser_use.browser.views import BrowserStateSummary
 	from browser_use.filesystem.file_system import FileSystem
 

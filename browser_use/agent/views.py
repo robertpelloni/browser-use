@@ -261,6 +261,7 @@ class AgentState(BaseModel):
 	current_plan_item_index: int = 0
 	plan_generation_step: int | None = None
 	last_model_output: AgentOutput | None = None
+	executed_action_names: list[str] = Field(default_factory=list)  # Track executed action names across steps
 
 	# Pause/resume state (kept serialisable for checkpointing)
 	paused: bool = False
