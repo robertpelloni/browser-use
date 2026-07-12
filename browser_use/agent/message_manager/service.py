@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
+from browser_use.agent.message_manager.safe_string import MessagePart
 from browser_use.agent.message_manager.views import (
 	HistoryItem,
 )
@@ -574,8 +575,10 @@ class MessageManager:
 	def _filter_sensitive_data(self, message: BaseMessage) -> BaseMessage:
 		"""Filter out sensitive data from the message"""
 
-		def replace_sensitive(value: str) -> str:
+		def replace_sensitive(value: str | MessagePart) -> str:
 			if not self.sensitive_data:
+				if isinstance(value, MessagePart):
+					return str(value)
 				return value
 
 			sensitive_values = collect_sensitive_data_values(self.sensitive_data)
@@ -583,11 +586,15 @@ class MessageManager:
 			# If there are no valid sensitive data entries, just return the original value
 			if not sensitive_values:
 				logger.warning('No valid entries found in sensitive_data dictionary')
+				if isinstance(value, MessagePart):
+					return str(value)
 				return value
 
 			return redact_sensitive_string(value, sensitive_values)
 
 		if isinstance(message.content, str):
+			message.content = replace_sensitive(message.content)
+		elif isinstance(message.content, MessagePart):
 			message.content = replace_sensitive(message.content)
 		elif isinstance(message.content, list):
 			for i, item in enumerate(message.content):
