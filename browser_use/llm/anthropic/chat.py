@@ -22,7 +22,7 @@ from httpx import Timeout
 from pydantic import BaseModel
 
 from browser_use.llm.anthropic.serializer import AnthropicMessageSerializer
-from browser_use.llm.base import BaseChatModel
+from browser_use.llm.base import BaseChatModel, exponential_backoff_retry
 from browser_use.llm.exceptions import ModelProviderError, ModelRateLimitError
 from browser_use.llm.messages import BaseMessage
 from browser_use.llm.schema import SchemaOptimizer
@@ -620,11 +620,23 @@ class ChatAnthropic(BaseChatModel):
 				# If no tool use block found, raise an error
 				raise ValueError('Expected tool use in response but none found')
 
-		except APIConnectionError as e:
-			raise ModelProviderError(message=e.message, model=self.name) from e
-		except RateLimitError as e:
-			raise ModelRateLimitError(message=e.message, model=self.name) from e
-		except APIStatusError as e:
-			raise ModelProviderError(message=e.message, status_code=e.status_code, model=self.name) from e
+		try:
+			# Use exponential backoff retry for multiple error types
+			return await exponential_backoff_retry(
+				func=_make_api_call,
+				rate_limit_error_types=(RateLimitError,),
+				server_error_types=(APIStatusError,),  # Will filter retryable errors automatically
+				connection_error_types=(APIConnectionError, httpx.ConnectError, httpx.TimeoutException),
+				max_retries=10,
+			)
+
 		except Exception as e:
-			raise ModelProviderError(message=str(e), model=self.name) from e
+			# All retry attempts failed - convert to standard exception format
+			if isinstance(e, RateLimitError):
+				raise ModelRateLimitError(message=f'Rate limit exceeded after 10 retries: {e.message}', model=self.name) from e
+			elif isinstance(e, APIConnectionError):
+				raise ModelProviderError(message=f'Connection failed after 10 retries: {e.message}', model=self.name) from e
+			elif isinstance(e, APIStatusError):
+				raise ModelProviderError(message=e.message, status_code=e.status_code, model=self.name) from e
+			else:
+				raise ModelProviderError(message=str(e), model=self.name) from e

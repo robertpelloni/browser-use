@@ -2,6 +2,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar, overload
 
+import httpx
 from groq import (
 	APIError,
 	APIResponseValidationError,
@@ -19,7 +20,7 @@ from groq.types.chat.completion_create_params import (
 from httpx import URL
 from pydantic import BaseModel
 
-from browser_use.llm.base import BaseChatModel, ChatInvokeCompletion
+from browser_use.llm.base import BaseChatModel, ChatInvokeCompletion, exponential_backoff_retry
 from browser_use.llm.exceptions import ModelProviderError, ModelRateLimitError
 from browser_use.llm.groq.parser import try_parse_groq_failed_generation
 from browser_use.llm.groq.serializer import GroqMessageSerializer
@@ -112,39 +113,22 @@ class ChatGroq(BaseChatModel):
 	) -> ChatInvokeCompletion[T] | ChatInvokeCompletion[str]:
 		groq_messages = GroqMessageSerializer.serialize_messages(messages)
 
-		try:
+		async def _make_api_call():
 			if output_format is None:
 				return await self._invoke_regular_completion(groq_messages)
 			else:
 				return await self._invoke_structured_output(groq_messages, output_format)
 
-		except RateLimitError as e:
-			raise ModelRateLimitError(message=e.response.text, status_code=e.response.status_code, model=self.name) from e
+		try:
+			# Use exponential backoff retry for multiple error types
+			return await exponential_backoff_retry(
+				func=_make_api_call,
+				rate_limit_error_types=(RateLimitError,),
+				server_error_types=(APIStatusError,),  # Will filter retryable errors automatically
+				connection_error_types=(httpx.ConnectError, httpx.TimeoutException),  # Only true connection errors
+				max_retries=10,
+			)
 
-		except APIResponseValidationError as e:
-			raise ModelProviderError(message=e.response.text, status_code=e.response.status_code, model=self.name) from e
-
-		except APIStatusError as e:
-			if output_format is None:
-				raise ModelProviderError(message=e.response.text, status_code=e.response.status_code, model=self.name) from e
-			else:
-				try:
-					logger.debug(f'Groq failed generation: {e.response.text}; fallback to manual parsing')
-
-					parsed_response = try_parse_groq_failed_generation(e, output_format)
-
-					logger.debug('Manual error parsing successful ✅')
-
-					return ChatInvokeCompletion(
-						completion=parsed_response,
-						usage=None,  # because this is a hacky way to get the outputs
-						# TODO: @groq needs to fix their parsers and validators
-					)
-				except Exception as _:
-					raise ModelProviderError(message=str(e), status_code=e.response.status_code, model=self.name) from e
-
-		except APIError as e:
-			raise ModelProviderError(message=e.message, model=self.name) from e
 		except Exception as e:
 			raise ModelProviderError(message=str(e), model=self.name) from e
 

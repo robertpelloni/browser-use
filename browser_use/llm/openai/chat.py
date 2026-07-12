@@ -322,4 +322,28 @@ class ChatOpenAI(BaseChatModel):
 			raise ModelProviderError(message=e.message, status_code=e.status_code, model=self.name) from e
 
 		except Exception as e:
-			raise ModelProviderError(message=str(e), model=self.name) from e
+			# All retry attempts failed - convert to standard exception format
+			if isinstance(e, RateLimitError):
+				try:
+					error_message = e.response.json().get('error', {}).get('message', 'Rate limit exceeded')
+				except Exception:
+					error_message = 'Rate limit exceeded'
+				raise ModelProviderError(
+					message=f'Rate limit exceeded after 10 retries: {error_message}',
+					status_code=e.response.status_code,
+					model=self.name,
+				) from e
+			elif isinstance(e, APIConnectionError):
+				raise ModelProviderError(message=f'Connection failed after 10 retries: {str(e)}', model=self.name) from e
+			elif isinstance(e, APIStatusError):
+				try:
+					error_message = e.response.json().get('error', {}).get('message', 'API error')
+				except Exception:
+					error_message = e.response.text if hasattr(e, 'response') else str(e)
+				raise ModelProviderError(
+					message=error_message,
+					status_code=e.response.status_code if hasattr(e, 'response') else 502,
+					model=self.name,
+				) from e
+			else:
+				raise ModelProviderError(message=str(e), model=self.name) from e
