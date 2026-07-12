@@ -22,6 +22,7 @@ def _disable_beta_agent_latest_version_check(monkeypatch):
 
 	monkeypatch.setattr(beta_service, 'check_latest_browser_use_version', no_latest_version)
 	monkeypatch.delenv('DEFAULT_LLM', raising=False)
+	monkeypatch.delenv('BROWSER_USE_TERMINAL_SOURCE_DIR', raising=False)
 	monkeypatch.setenv('BROWSER_USE_API_KEY', 'test-browser-use-api-key')
 
 
@@ -2659,6 +2660,7 @@ def test_rust_terminal_binary_missing_error_mentions_install(monkeypatch):
 	message = str(exc_info.value)
 	assert 'https://browser-use.com/terminal/install.sh' in message
 	assert 'browser-use-core' in message
+	assert 'BROWSER_USE_TERMINAL_SOURCE_DIR' in message
 	assert 'BROWSER_USE_TERMINAL_BINARY' in message
 
 
