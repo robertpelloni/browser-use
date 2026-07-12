@@ -596,7 +596,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			object_id = target_result['object']['objectId']
 
-			# Get target element info
+			# Get target element info - with shadow DOM support
 			target_info_result = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
 				params={
 					'objectId': object_id,
@@ -611,12 +611,33 @@ class DefaultActionWatchdog(BaseWatchdog):
 							};
 						};
 
+						// Check if element is inside a shadow DOM by checking its root node
+						const rootNode = this.getRootNode();
+						const inShadowDom = rootNode instanceof ShadowRoot;
 
-						const elementAtPoint = document.elementFromPoint(arguments[0], arguments[1]);
-						if (!elementAtPoint) {
-							return { targetInfo: getElementInfo(this), isClickable: false };
+						// Use appropriate elementFromPoint based on whether we're in shadow DOM
+						// document.elementFromPoint doesn't pierce shadow DOM boundaries,
+						// so we need to use shadowRoot.elementFromPoint for shadow DOM elements
+						let elementAtPoint;
+						if (inShadowDom) {
+							// For shadow DOM elements, use shadowRoot.elementFromPoint
+							elementAtPoint = rootNode.elementFromPoint(arguments[0], arguments[1]);
+						} else {
+							// For regular DOM elements, use document.elementFromPoint
+							elementAtPoint = document.elementFromPoint(arguments[0], arguments[1]);
+
+							// If we got the shadow host, try to pierce into the shadow DOM
+							if (elementAtPoint && elementAtPoint.shadowRoot) {
+								const shadowElement = elementAtPoint.shadowRoot.elementFromPoint(arguments[0], arguments[1]);
+								if (shadowElement) {
+									elementAtPoint = shadowElement;
+								}
+							}
 						}
 
+						if (!elementAtPoint) {
+							return { targetInfo: getElementInfo(this), isClickable: false, inShadowDom: inShadowDom };
+						}
 
 						// Simple containment-based clickability logic
 						let isClickable = this === elementAtPoint ||
@@ -664,7 +685,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 						return {
 							targetInfo: getElementInfo(this),
 							elementAtPointInfo: getElementInfo(elementAtPoint),
-							isClickable: isClickable
+							isClickable: isClickable,
+							inShadowDom: inShadowDom
 						};
 					}
 					""",
@@ -680,15 +702,18 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			target_data = target_info_result['result']['value']
 			is_clickable = target_data.get('isClickable', False)
+			in_shadow_dom = target_data.get('inShadowDom', False)
 
 			if is_clickable:
-				self.logger.debug('Element is clickable (target, contained, or semantically related)')
+				shadow_info = ' (in shadow DOM)' if in_shadow_dom else ''
+				self.logger.debug(f'Element is clickable (target, contained, or semantically related){shadow_info}')
 				return False
 			else:
 				target_info = target_data.get('targetInfo', {})
 				element_at_point_info = target_data.get('elementAtPointInfo', {})
+				shadow_info = ' [shadow DOM]' if in_shadow_dom else ''
 				self.logger.debug(
-					f'Element is occluded. Target: {target_info.get("tagName", "unknown")} '
+					f'Element is occluded{shadow_info}. Target: {target_info.get("tagName", "unknown")} '
 					f'(id={target_info.get("id", "none")}), '
 					f'ElementAtPoint: {element_at_point_info.get("tagName", "unknown")} '
 					f'(id={element_at_point_info.get("id", "none")})'
