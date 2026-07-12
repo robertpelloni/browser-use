@@ -88,7 +88,8 @@ cli-oci = ["browser-use[cli,oci]"]
 all = ["browser-use[cli,examples,aws,oci]"]
 
 # will prefer to use local source code checked out in ../../browser-use (if present) instead of pypi browser-use package
-# [tool.uv.sources]
+[tool.uv.sources]
+cdp-use = { path = "../cdp-use", editable = true }
 # bubus = { path = "../bubus", editable = true }
 
 

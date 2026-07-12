@@ -502,6 +502,7 @@ class BrowserSession(
 	_dom_watchdog: Any | None = PrivateAttr(default=None)
 	_screenshot_watchdog: Any | None = PrivateAttr(default=None)
 	_permissions_watchdog: Any | None = PrivateAttr(default=None)
+	_captcha_watchdog: Any | None = PrivateAttr(default=None)
 	_recording_watchdog: Any | None = PrivateAttr(default=None)
 	_har_recording_watchdog: Any | None = PrivateAttr(default=None)
 	_captcha_watchdog: Any | None = PrivateAttr(default=None)
@@ -958,6 +959,13 @@ class BrowserSession(
 		self._permissions_watchdog = PermissionsWatchdog(event_bus=self.event_bus, browser_session=self)
 		# self.event_bus.on(BrowserConnectedEvent, self._permissions_watchdog.on_BrowserConnectedEvent)
 		self._permissions_watchdog.attach_to_session()
+
+		# Initialize CaptchaWatchdog (handles captcha solving events and coordinates agent pausing)
+		from browser_use.browser.watchdogs.captcha_watchdog import CaptchaWatchdog
+
+		CaptchaWatchdog.model_rebuild()
+		self._captcha_watchdog = CaptchaWatchdog(event_bus=self.event_bus, browser_session=self)
+		self._captcha_watchdog.attach_to_session()
 
 		# Initialize DefaultActionWatchdog (handles all default actions like click, type, scroll, go back, go forward, refresh, wait, send keys, upload file, scroll to text, etc.)
 		DefaultActionWatchdog.model_rebuild()
