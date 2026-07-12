@@ -15,6 +15,8 @@ from browser_use.agent.views import (
 	MessageManagerState,
 )
 from browser_use.browser.views import BrowserStateSummary
+from browser_use.dom.utils import cap_text_length
+from browser_use.dom.views import DOMElementNode, SelectorMap
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.llm.base import BaseChatModel
 from browser_use.llm.messages import (
@@ -33,6 +35,9 @@ from browser_use.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Load environment variables for Relace API
+load_dotenv()
 
 
 class MessageManager:
@@ -535,7 +540,7 @@ class MessageManager:
 		# Create single state message with all content
 		assert browser_state_summary
 		state_message = AgentMessagePrompt(
-			browser_state_summary=browser_state_summary,
+			browser_state_summary=reranked_browser_state,  # Use the reranked browser state
 			file_system=self.file_system,
 			agent_history_description=self.agent_history_description,
 			read_state_description=self.state.read_state_description,
