@@ -506,6 +506,7 @@ class BrowserSession(
 	_recording_watchdog: Any | None = PrivateAttr(default=None)
 	_har_recording_watchdog: Any | None = PrivateAttr(default=None)
 	_captcha_watchdog: Any | None = PrivateAttr(default=None)
+	_execution_freeze_watchdog: Any | None = PrivateAttr(default=None)
 	_watchdogs_attached: bool = PrivateAttr(default=False)
 
 	_cloud_browser_client: CloudBrowserClient = PrivateAttr(default_factory=lambda: CloudBrowserClient())
@@ -1014,6 +1015,15 @@ class BrowserSession(
 			CaptchaWatchdog.model_rebuild()
 			self._captcha_watchdog = CaptchaWatchdog(event_bus=self.event_bus, browser_session=self)
 			self._captcha_watchdog.attach_to_session()
+
+		# Initialize ExecutionFreezeWatchdog if enabled
+		if self.browser_profile.freeze_execution_between_steps:
+			from browser_use.browser.watchdogs.execution_freeze_watchdog import ExecutionFreezeWatchdog
+
+			ExecutionFreezeWatchdog.model_rebuild()
+			self._execution_freeze_watchdog = ExecutionFreezeWatchdog(event_bus=self.event_bus, browser_session=self)
+			self._execution_freeze_watchdog.attach_to_session()
+			self.logger.info('⏸️ Execution freezing enabled — JS will be paused between agent steps')
 
 		# Mark watchdogs as attached to prevent duplicate attachment
 		self._watchdogs_attached = True
