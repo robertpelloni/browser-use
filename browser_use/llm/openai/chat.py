@@ -77,6 +77,7 @@ class ChatOpenAI(BaseChatModel):
 	top_p: float | None = None
 	add_schema_to_system_prompt: bool = False  # Add JSON schema to system prompt instead of using response_format
 	dont_force_structured_output: bool = False  # If True, the model will not be forced to output a structured output
+	include_action_descriptions: bool = False  # Add action descriptions to system prompt for weaker models
 	remove_min_items_from_schema: bool = (
 		False  # If True, remove minItems from JSON schema (for compatibility with some providers)
 	)
@@ -324,6 +325,20 @@ class ChatOpenAI(BaseChatModel):
 						openai_messages[0]['content'] = list(openai_messages[0]['content']) + [
 							ChatCompletionContentPartTextParam(text=schema_text, type='text')
 						]
+
+				# Add action descriptions to system prompt for weaker models
+				if self.include_action_descriptions and openai_messages and openai_messages[0]['role'] == 'system':
+					# Use original schema with $defs to generate descriptions
+					original_schema = output_format.model_json_schema()
+					action_descriptions = self._generate_action_descriptions(original_schema)
+					if action_descriptions:
+						desc_text = f'\n\n<available_actions>\nThe `action` field is a list. Each element is an object with one action name as key and parameters dict as value.\n\n{action_descriptions}\n</available_actions>'
+						if isinstance(openai_messages[0]['content'], str):
+							openai_messages[0]['content'] += desc_text
+						elif isinstance(openai_messages[0]['content'], Iterable):
+							openai_messages[0]['content'] = list(openai_messages[0]['content']) + [
+								ChatCompletionContentPartTextParam(text=desc_text, type='text')
+							]
 
 				if self.dont_force_structured_output:
 					response = await self.get_client().chat.completions.create(
