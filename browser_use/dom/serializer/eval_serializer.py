@@ -285,12 +285,26 @@ class DOMEvalSerializer:
 			'ol',
 		]
 
+		# Check if parent is a table body
+		is_table_body = (
+			node.original_node.node_type == NodeType.ELEMENT_NODE
+			and node.original_node.tag_name.lower() in ['tbody', 'table']
+		)
+
 		# Track list items and consecutive links
 		li_count = 0
 		max_list_items = 50
 		consecutive_link_count = 0
 		max_consecutive_links = 50
 		total_links_skipped = 0
+
+		# Track table rows
+		tr_count = 0
+		max_table_rows = 8
+
+		# Track repeated class patterns for product cards/search results
+		class_counts: dict[str, int] = {}
+		max_repeated_class_items = 6
 
 		for child in node.children:
 			# Get tag name for this child
@@ -304,6 +318,25 @@ class DOMEvalSerializer:
 				# Skip li elements after the 5th one
 				if li_count > max_list_items:
 					continue
+
+			# If we're in a table body and this child is a tr element
+			if is_table_body and child.original_node.node_type == NodeType.ELEMENT_NODE:
+				if child.original_node.tag_name.lower() == 'tr':
+					tr_count += 1
+					# Skip rows after the 8th one
+					if tr_count > max_table_rows:
+						continue
+
+			# Track repeated class patterns (product cards, search results, etc.)
+			if child.original_node.node_type == NodeType.ELEMENT_NODE:
+				if child.original_node.attributes and 'class' in child.original_node.attributes:
+					class_value = child.original_node.attributes['class']
+					# Only track if class has multiple words (more specific)
+					if ' ' in class_value:
+						class_counts[class_value] = class_counts.get(class_value, 0) + 1
+						# Skip items with same class after 6th occurrence
+						if class_counts[class_value] > max_repeated_class_items:
+							continue
 
 			# Track consecutive anchor tags (links)
 			if current_tag == 'a':
@@ -378,7 +411,7 @@ class DOMEvalSerializer:
 						# Cap at 25 chars for other attributes
 						value = cap_text_length(value, 80)
 
-					attrs.append(f'{attr}="{value}"')
+					attributes_to_include[attr] = value
 
 		# Note: We intentionally don't add role from ax_node here because:
 		# 1. If role is explicitly set in HTML, it's already captured above via EVAL_KEY_ATTRIBUTES

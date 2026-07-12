@@ -26,6 +26,7 @@ from browser_use.llm.messages import (
 from browser_use.screenshots.service import ScreenshotService
 from browser_use.tokens.service import TokenCost
 from browser_use.tools.service import Tools
+from browser_use.utils import replace_shortened_urls_in_text, shorten_urls_in_text
 
 from .namespace import create_namespace
 from .views import ExecutionStatus, NotebookSession
@@ -54,6 +55,7 @@ class CodeUseAgent:
 		sensitive_data: dict[str, str | dict[str, str]] | None = None,
 		max_steps: int = 100,
 		use_vision: bool = True,
+		_url_shortening_limit: int = 25,
 		**kwargs,
 	):
 		"""
@@ -71,6 +73,7 @@ class CodeUseAgent:
 			sensitive_data: Optional sensitive data dictionary
 			max_steps: Maximum number of execution steps
 			use_vision: Whether to include screenshots in LLM messages (default: True)
+			_url_shortening_limit: Maximum length for URL query+fragment before shortening (default: 25)
 			**kwargs: Additional keyword arguments for compatibility (ignored)
 		"""
 		# Log and ignore unknown kwargs for compatibility
@@ -87,6 +90,7 @@ class CodeUseAgent:
 		self.sensitive_data = sensitive_data
 		self.max_steps = max_steps
 		self.use_vision = use_vision
+		self._url_shortening_limit = _url_shortening_limit
 
 		self.session = NotebookSession()
 		self.namespace: dict[str, Any] = {}
@@ -237,15 +241,6 @@ class CodeUseAgent:
 				# Execute code
 				output, error, browser_state = await self._execute_code(code)
 
-				# If multiple blocks detected, add warning to the output
-				if has_multiple_blocks and not error:
-					warning_msg = (
-						'\n\n⚠️ WARNING: You output multiple code blocks. '
-						'Only the FIRST code block was executed. '
-						'Please output ONE code block per step.'
-					)
-					output = (output + warning_msg) if output else warning_msg.strip()
-
 				# Track consecutive errors
 				if error:
 					self._consecutive_errors += 1
@@ -394,6 +389,21 @@ class CodeUseAgent:
 			self._last_browser_state_text = None
 			self._last_screenshot = None
 
+		# Shorten URLs in messages before sending to LLM
+		url_replacements: dict[str, str] = {}
+		for message in messages_to_send:
+			if isinstance(message, (UserMessage, AssistantMessage)):
+				if isinstance(message.content, str):
+					# Simple string content
+					message.content, replaced_urls = shorten_urls_in_text(message.content, self._url_shortening_limit)
+					url_replacements.update(replaced_urls)
+				elif isinstance(message.content, list):
+					# List of content parts
+					for part in message.content:
+						if isinstance(part, ContentPartTextParam):
+							part.text, replaced_urls = shorten_urls_in_text(part.text, self._url_shortening_limit)
+							url_replacements.update(replaced_urls)
+
 		# Call LLM with message history (including temporary browser state message)
 		response = await self.llm.ainvoke(messages_to_send)
 
@@ -411,14 +421,8 @@ class CodeUseAgent:
 		js_code = None
 		python_code = response.completion
 
-		# Try to extract code from markdown code blocks
-		# IMPORTANT: Only extract the FIRST code block to enforce single-step execution
-		if '```python' in code:
-			# Extract code between ```python and ```
-			parts = code.split('```python')
-			if len(parts) > 1:
-				code_part = parts[1].split('```')[0]
-				code = code_part.strip()
+		# Extract all code blocks from response and combine them
+		code = full_response
 
 				# Check if there are multiple code blocks and warn
 				if len(parts) > 2:
@@ -443,14 +447,46 @@ class CodeUseAgent:
 			if len(parts) > 1:
 				python_code = parts[1].strip()
 
-				# Check if there are multiple code blocks and warn
-				if len(parts) > 3:  # More than 3 means more than 1 code block (opening, content, closing = 3 parts)
-					logger.warning(
-						'⚠️ LLM output contains multiple code blocks. Only executing the FIRST one. '
-						'The agent should output ONE code block per step.'
-					)
+		# Pattern to match code blocks: ```language\ncode\n```
+		block_pattern = r'```(\w+)?\n(.*?)```'
+		matches = re.findall(block_pattern, code, re.DOTALL)
 
-		# Add to LLM messages
+		if matches:
+			# Extract blocks and build combined code
+			combined_blocks = []
+			js_block_count = 0
+
+			for lang, block_code in matches:
+				lang = lang.lower() if lang else 'python'
+				block_code = block_code.strip()
+
+				if not block_code:
+					continue
+
+				if lang in ['js', 'javascript']:
+					# JavaScript block: wrap in evaluate() and store result with unique variable name
+					js_block_count += 1
+					result_var = 'js_result' if js_block_count == 1 else f'js_result_{js_block_count}'
+					combined_blocks.append(f'{result_var} = await evaluate("""{block_code}""")')
+					logger.info(f'JavaScript block {js_block_count} detected: will execute via evaluate() and store as {result_var}')
+				elif lang == 'python' or not lang:
+					# Python block: add directly
+					combined_blocks.append(block_code)
+				else:
+					# Unknown language: treat as Python
+					combined_blocks.append(block_code)
+
+			if combined_blocks:
+				code = '\n'.join(combined_blocks)
+				if len(combined_blocks) > 1:
+					logger.info(f'Multiple code blocks detected: {len(combined_blocks)} blocks will execute sequentially')
+			else:
+				code = ''
+		else:
+			# No code blocks found with fences, return empty
+			code = ''
+
+		# Add to LLM messages (use original response from LLM, not the restored one)
 		self._llm_messages.append(AssistantMessage(content=response.completion))
 
 		return python_code, full_response, js_code
@@ -716,6 +752,18 @@ __code_exec_coro__ = __code_exec__()
 				lines.append(f'\n[DOM truncated after {max_dom_length} characters. Full page contains {len(dom_html)} characters total.]')
 			else:
 				lines.append(dom_html)
+
+			# Add available variables section
+			user_defined_names = []
+			for name, value in self.namespace.items():
+				# Skip private variables, built-ins, and imported modules
+				if name.startswith('_') or name in ['browser', 'file_system', 'wait', 'json', 'pandas', 'bs4', 'pypdf', 'matplotlib', 'numpy', 'plt', 'done' , 'evaluate', 'navigate', 'asyncio', 'Path', 'csv', 're', 'datetime', 'np', 'pd', 'requests', 'BeautifulSoup', 'PdfReader', 'click', 'input_text', 'send_keys', 'upload_file', 'get_selector_from_index']:
+					continue
+				user_defined_names.append(name)
+
+			if user_defined_names:
+				lines.append('')
+				lines.append(f"**Available variables:** {', '.join(sorted(user_defined_names))}")
 
 			browser_state_text = '\n'.join(lines)
 			screenshot = state.screenshot if include_screenshot else None
