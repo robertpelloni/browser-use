@@ -584,8 +584,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 					invalidate_dom_cache()
 					return None
 
-			# Perform target-level scroll
-			await self._scroll_with_cdp_gesture(pixels)
+		# Perform target-level scroll
+		await self._scroll_with_cdp_gesture(pixels)
 
 			# Note: We don't clear cached state here - let multi_act handle DOM change detection
 			# by explicitly rebuilding and comparing when needed

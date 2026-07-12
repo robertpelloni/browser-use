@@ -258,6 +258,7 @@ class BrowserSession(BaseModel):
 		channel: str | None = None,
 		chromium_sandbox: bool | None = None,
 		devtools: bool | None = None,
+		background_mode: bool | None = None,
 		downloads_path: str | Path | None = None,
 		traces_dir: str | Path | None = None,
 		# From BrowserContextArgs
