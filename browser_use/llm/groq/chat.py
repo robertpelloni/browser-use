@@ -96,19 +96,26 @@ class ChatGroq(BaseChatModel):
 		return f'ChatGroq(model={self.model}, api_key={sanitize_api_key(self.api_key)})'
 
 	def _get_usage(self, response: ChatCompletion) -> ChatInvokeUsage | None:
-		usage = (
-			ChatInvokeUsage(
-				prompt_tokens=response.usage.prompt_tokens,
-				completion_tokens=response.usage.completion_tokens,
-				total_tokens=response.usage.total_tokens,
-				prompt_cached_tokens=None,  # Groq doesn't support cached tokens
-				prompt_cache_creation_tokens=None,
-				prompt_image_tokens=None,
-			)
-			if response.usage is not None
-			else None
+		if response.usage is None:
+			return None
+		# Groq is OpenAI-compatible: when prefix-cached models report it, they surface
+		# `usage.prompt_tokens_details.cached_tokens` like OpenAI. The nested payload may
+		# arrive as a typed object (newer SDK builds) or as a plain dict (older builds /
+		# proxied responses) — handle both shapes so cache hits aren't silently dropped in
+		# the compatibility path.
+		prompt_details = getattr(response.usage, 'prompt_tokens_details', None)
+		if isinstance(prompt_details, dict):
+			cached_tokens = prompt_details.get('cached_tokens')
+		else:
+			cached_tokens = getattr(prompt_details, 'cached_tokens', None) if prompt_details else None
+		return ChatInvokeUsage(
+			prompt_tokens=response.usage.prompt_tokens,
+			completion_tokens=response.usage.completion_tokens,
+			total_tokens=response.usage.total_tokens,
+			prompt_cached_tokens=cached_tokens,
+			prompt_cache_creation_tokens=None,
+			prompt_image_tokens=None,
 		)
-		return usage
 
 	@overload
 	async def ainvoke(
