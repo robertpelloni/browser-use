@@ -600,6 +600,7 @@ class Agent(
 			file_system=self.file_system,
 			state=self.state.message_manager_state,
 			use_thinking=self.settings.use_thinking,
+			exclude_memory_fields=self.settings.exclude_memory_fields,
 			# Settings that were previously in MessageManagerSettings
 			include_attributes=self.settings.include_attributes,
 			sensitive_data=sensitive_data,
@@ -4626,7 +4627,9 @@ class Agent(
 			self.AgentOutput = AgentOutput.type_with_custom_actions_no_thinking(self.ActionModel)
 
 		self.DoneActionModel = self.tools.registry.create_action_model(include_actions=['done'], page_url=page_url)
-		if self.settings.flash_mode:
+		if self.settings.ultra_flash_lobotomized_mode:
+			self.DoneAgentOutput = AgentOutput.type_with_custom_actions_ultra_flash_lobotomized_mode(self.DoneActionModel)
+		elif self.settings.flash_mode:
 			self.DoneAgentOutput = AgentOutput.type_with_custom_actions_flash_mode(self.DoneActionModel)
 		elif getattr(self, '_is_gemini_3', False):
 			self.DoneAgentOutput = AgentOutput.type_with_custom_actions_no_thinking(self.DoneActionModel)
