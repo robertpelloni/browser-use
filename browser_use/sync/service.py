@@ -57,6 +57,13 @@ class CloudSync:
 	async def _send_event(self, event: BaseEvent) -> None:
 		"""Send event to cloud API"""
 		try:
+			# Only send events if authenticated
+			if not self.auth_client or not self.auth_client.is_authenticated:
+				# Store event for retry after auth
+				if self.auth_client:
+					self.pending_events.append(event)
+				return
+
 			headers = {}
 
 			# Override user_id only if it's not already set to a specific value
