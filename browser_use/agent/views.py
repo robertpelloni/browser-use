@@ -487,9 +487,9 @@ class AgentOutput(BaseModel):
 	_native_tool_results: list[Any] = PrivateAttr(default_factory=list)
 
 	thinking: str | None = None
-	evaluation_previous_goal: str | None = None
-	memory: str | None = None
-	next_goal: str | None = None
+	evaluation_previous_goal: str
+	memory: str
+	next_goal: str
 	current_plan_item: int | None = None
 	plan_update: list[str] | None = None
 	action: list[ActionModel] = Field(
@@ -501,12 +501,6 @@ class AgentOutput(BaseModel):
 	evaluation_previous_goal: str | None = None
 	memory: str | None = None
 	next_goal: str | None = None
-
-	@classmethod
-	def model_json_schema(cls, **kwargs):
-		schema = super().model_json_schema(**kwargs)
-		schema['required'] = ['evaluation_previous_goal', 'memory', 'next_goal', 'action']
-		return schema
 
 	@property
 	def current_state(self) -> AgentBrain:
