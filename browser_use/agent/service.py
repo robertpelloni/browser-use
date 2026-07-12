@@ -1025,11 +1025,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 	@observe(name='agent.step', ignore_output=True, ignore_input=True)
 	@time_execution_async('--step')
 	async def step(self, step_info: AgentStepInfo | None = None) -> None:
-		"""Execute one step of the task"""
-		# Initialize timing first, before any exceptions can occur
-
+		"""Execute one step with parallel timelines"""
 		self.step_start_time = time.time()
-
 		browser_state_summary = None
 
 		try:
@@ -1069,9 +1066,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			await self._post_process()
 
 		except Exception as e:
-			# Handle ALL exceptions in one place
 			await self._handle_step_error(e)
-
 		finally:
 			await self._finalize(browser_state_summary)
 
@@ -1080,34 +1075,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		"""Prepare the context for the step: browser state, action models, page actions"""
 		# step_start_time is now set in step() method
 
-		assert self.browser_session is not None, 'BrowserSession is not set up'
-
-		self.logger.debug(f'🌐 Step {self.state.n_steps}: Getting browser state...')
-		# Always take screenshots for all steps
-		self.logger.debug('📸 Requesting browser state with include_screenshot=True')
-		browser_state_summary = await self.browser_session.get_browser_state_summary(
-			include_screenshot=True,  # always capture even if use_vision=False so that cloud sync is useful (it's fast now anyway)
-			include_recent_events=self.include_recent_events,
-		)
+		# Log context info
 		if browser_state_summary.screenshot:
-			self.logger.debug(f'📸 Got browser state WITH screenshot, length: {len(browser_state_summary.screenshot)}')
+			self.logger.debug(f'📸 Using cached browser state WITH screenshot, length: {len(browser_state_summary.screenshot)}')
 		else:
-			self.logger.debug('📸 Got browser state WITHOUT screenshot')
-
-		# Check for new downloads after getting browser state (catches PDF auto-downloads and previous step downloads)
-		await self._check_and_update_downloads(f'Step {self.state.n_steps}: after getting browser state')
+			self.logger.debug('📸 Using cached browser state WITHOUT screenshot')
 
 		self._log_step_context(browser_state_summary)
 		await self._check_stop_or_pause()
 
-		# Update action models with page-specific actions
-		self.logger.debug(f'📝 Step {self.state.n_steps}: Updating action models...')
-		await self._update_action_models_for_page(browser_state_summary.url)
-
-		# Get page-specific filtered actions
-		page_filtered_actions = self.tools.registry.get_prompt_description(browser_state_summary.url)
-
-		# Page-specific actions will be included directly in the browser_state message
+		# Create messages with previous step's model_output and result
 		self.logger.debug(f'💬 Step {self.state.n_steps}: Creating state messages for context...')
 
 		# Get unavailable skills info if skills service is enabled
