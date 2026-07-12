@@ -741,8 +741,36 @@ class Agent(
 			if self.browser_session and not task_is_done:
 				await self.browser_session.settle_and_freeze_execution()
 
-			# Phase 3: Post-processing
+			# Phase 3: Get actions and start parallel execution immediately
+			actions, full_response_task = await self._get_next_action_parallel(browser_state_summary)
+
+			action_task = asyncio.create_task(self._execute_actions(actions))
+			self.logger.debug(f'⚡ Step {self.state.n_steps}: Actions executing while response completes in background...')
+
+			# Wait for actions to complete ONLY
+			result = await action_task
+			self.state.last_result = result
+
+			# Phase 4: Continue immediately with basic post-processing (no model output needed)
+			self.logger.debug(
+				f'⚡ Step {self.state.n_steps}: Actions complete! Continuing with post-processing while response completes in background...'
+			)
 			await self._post_process()
+
+			# Phase 5: NOW wait for full model output (only when we absolutely need it)
+			self.logger.debug(f'⚡ Step {self.state.n_steps}: Waiting for complete model output...')
+			model_output = await full_response_task
+			self.state.last_model_output = model_output
+
+			# Check again for paused/stopped state after getting model output
+			await self._raise_if_stopped_or_paused()
+
+			# Handle callbacks and conversation saving
+			input_messages = self._message_manager.get_messages()
+			await self._handle_post_llm_processing(browser_state_summary, input_messages)
+
+			# Check again if Ctrl+C was pressed before we commit the output to history
+			await self._raise_if_stopped_or_paused()
 
 		except Exception as e:
 			await self._handle_step_error(e)
@@ -760,6 +788,7 @@ class Agent(
 		else:
 			self.logger.debug('📸 Using cached browser state WITHOUT screenshot')
 
+		# Log context (synchronous, fast)
 		self._log_step_context(browser_state_summary)
 		await self._check_stop_or_pause()
 
@@ -1035,7 +1064,12 @@ class Agent(
 				f'LLM call timed out after {self.settings.llm_timeout} seconds. Keep your thinking and output short.'
 			)
 
-		self.state.last_model_output = model_output
+	async def _execute_actions(self, actions: list[ActionModel] | None = None) -> list[ActionResult]:
+		"""Execute the actions from model output or provided actions list"""
+		if actions is None:
+			if self.state.last_model_output is None:
+				raise ValueError('No model output to execute actions from')
+			actions = self.state.last_model_output.action
 
 		# Check again for paused/stopped state after getting model output
 		await self._check_stop_or_pause()
@@ -1061,6 +1095,7 @@ class Agent(
 		else:
 			result = await self.multi_act(self.state.last_model_output.action)
 		self.state.last_result = result
+		return result
 
 	@observe_debug(ignore_input=True, ignore_output=True, name='post_process_parallel')
 	async def _post_process(self) -> None:

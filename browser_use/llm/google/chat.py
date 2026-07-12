@@ -1,6 +1,7 @@
 import asyncio
 import importlib.metadata
 import json
+import io
 import logging
 import random
 import time
@@ -665,6 +666,260 @@ class ChatGoogle(BaseChatModel):
 
 	@overload
 	async def ainvoke(self, messages: list[BaseMessage], output_format: type[T], **kwargs: Any) -> ChatInvokeCompletion[T]: ...
+
+
+	async def astream_parallel(self, messages: list[BaseMessage], output_format: type[T]):
+		"""
+		Streaming method that yields actions first, then full response for true parallel execution.
+		"""
+		contents, system_instruction = GoogleMessageSerializer.serialize_messages(
+			messages, include_system_in_user=self.include_system_in_user
+		)
+
+		# Build config dictionary starting with user-provided config
+		config: types.GenerateContentConfigDict = {}
+		if self.config:
+			config = self.config.copy()
+
+		# Apply model-specific configuration
+		if self.temperature is not None:
+			config['temperature'] = self.temperature
+
+		# Add system instruction if present
+		if system_instruction:
+			config['system_instruction'] = system_instruction
+
+		if self.top_p is not None:
+			config['top_p'] = self.top_p
+
+		if self.seed is not None:
+			config['seed'] = self.seed
+
+		# Set default for flash models
+		if self.thinking_budget is None and ('gemini-2.5-flash' in self.model or 'gemini-flash' in self.model):
+			self.thinking_budget = 0
+
+		if self.thinking_budget is not None:
+			thinking_config_dict: types.ThinkingConfigDict = {'thinking_budget': self.thinking_budget}
+			config['thinking_config'] = thinking_config_dict
+
+		if self.max_output_tokens is not None:
+			config['max_output_tokens'] = self.max_output_tokens
+
+		# Handle structured output
+		config['response_mime_type'] = 'application/json'
+		optimized_schema = SchemaOptimizer.create_optimized_json_schema(output_format)
+		gemini_schema = self._fix_gemini_schema(optimized_schema)
+		config['response_schema'] = gemini_schema
+
+		# Create streaming request
+		stream = await self.get_client().aio.models.generate_content_stream(
+			model=self.model,
+			contents=contents,
+			config=config,
+		)
+
+		# Track streaming state
+		full_response_text = ""
+		stripped_response = ""
+		actions_yielded = False
+		last_chunk = None
+
+		async for chunk in stream:
+			if chunk.text:
+				full_response_text += chunk.text
+				stripped_response += chunk.text.strip().replace("\n", "").replace(" ", "")
+
+				# Yield actions as soon as we detect them
+				if not actions_yielded and "],\"thinking\":" in stripped_response:
+					end_index = stripped_response.index("\"thinking\":")
+					actions_json = stripped_response[:end_index]
+					actions_json = actions_json.replace("{\"action\":", "")
+
+					try:
+						# Parse and validate actions
+						actions_data = json.loads("{\"action\":" + actions_json + "]}")
+						actions_completion = output_format.model_validate(actions_data)
+
+						yield ChatInvokeCompletion(
+							completion=actions_completion,
+							usage=ChatInvokeUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+						)
+						actions_yielded = True
+					except (json.JSONDecodeError, ValueError) as e:
+						pass  # Continue if we can't parse actions yet
+
+			last_chunk = chunk
+
+		# Calculate final usage from last chunk
+		usage = self._get_usage(last_chunk) if last_chunk else ChatInvokeUsage(
+			prompt_tokens=0, completion_tokens=0, total_tokens=0
+		)
+
+		# Yield final complete response
+		if full_response_text:
+			try:
+				text = full_response_text.strip()
+				if text.startswith('```json') and text.endswith('```'):
+					text = text[7:-3].strip()
+				elif text.startswith('```') and text.endswith('```'):
+					text = text[3:-3].strip()
+
+				parsed_data = json.loads(text)
+				completion = output_format.model_validate(parsed_data)
+
+				yield ChatInvokeCompletion(
+					completion=completion,
+					usage=usage
+				)
+			except (json.JSONDecodeError, ValueError) as e:
+				raise ModelProviderError(
+					message=f'Failed to parse final response: {str(e)}',
+					status_code=500,
+					model=self.model,
+				) from e
+
+	async def astream(self, messages: list[BaseMessage], output_format: type[T] | None = None) -> ChatInvokeCompletion[T] | ChatInvokeCompletion[str]:
+		"""
+		Invoke the model using streaming API and produce a response equivalent to the non-streaming one.
+
+		Args:
+			messages: List of chat messages
+			output_format: Optional Pydantic model class for structured output
+
+		Returns:
+			Either a string response or an instance of output_format wrapped in ChatInvokeCompletion
+		"""
+		contents, system_instruction = GoogleMessageSerializer.serialize_messages(
+			messages, include_system_in_user=self.include_system_in_user
+		)
+
+		# Build config dictionary starting with user-provided config
+		config: types.GenerateContentConfigDict = {}
+		if self.config:
+			config = self.config.copy()
+
+		# Apply model-specific configuration
+		if self.temperature is not None:
+			config['temperature'] = self.temperature
+
+		# Add system instruction if present
+		if system_instruction:
+			config['system_instruction'] = system_instruction
+
+		if self.top_p is not None:
+			config['top_p'] = self.top_p
+
+		if self.seed is not None:
+			config['seed'] = self.seed
+
+		# Set default for flash models
+		if self.thinking_budget is None and ('gemini-2.5-flash' in self.model or 'gemini-flash' in self.model):
+			self.thinking_budget = 0
+
+		if self.thinking_budget is not None:
+			thinking_config_dict: types.ThinkingConfigDict = {'thinking_budget': self.thinking_budget}
+			config['thinking_config'] = thinking_config_dict
+
+		if self.max_output_tokens is not None:
+			config['max_output_tokens'] = self.max_output_tokens
+
+		# Handle structured output
+		if output_format is not None:
+			config['response_mime_type'] = 'application/json'
+			# Convert Pydantic model to Gemini-compatible schema
+			optimized_schema = SchemaOptimizer.create_optimized_json_schema(output_format)
+			gemini_schema = self._fix_gemini_schema(optimized_schema)
+			config['response_schema'] = gemini_schema
+
+		# Create streaming request
+		stream = await self.get_client().aio.models.generate_content_stream(
+			model=self.model,
+			contents=contents,
+			config=config,
+		)
+
+		# Accumulate response text and track the last chunk for metadata
+		full_response_text = ""
+		stripped_response = ""
+		actions = None
+		last_chunk = None
+		prompt_tokens = 0
+		completion_tokens = 0
+		total_tokens = 0
+		prompt_cached_tokens = 0
+		prompt_cache_creation_tokens = 0
+		prompt_image_tokens = 0
+
+		async for chunk in stream:
+			if chunk.text:
+				full_response_text += chunk.text
+				stripped_response += chunk.text.strip().replace("\n", "").replace(" ", "")
+
+				if not actions and "],\"thinking\":" in stripped_response:
+					end_index = stripped_response.index("\"thinking\":")
+					actions = stripped_response[:end_index]
+					actions = actions.replace("{\"action\":", "")
+					print(f"Found actions:{actions}")
+
+			last_chunk = chunk
+			"""prompt_tokens += last_chunk.usage_metadata.prompt_token_count or 0
+			completion_tokens += last_chunk.usage_metadata.candidates_token_count or 0
+			total_tokens += last_chunk.usage_metadata.total_token_count or 0
+			prompt_cached_tokens += last_chunk.usage_metadata.cached_content_token_count or 0
+			prompt_cache_creation_tokens += last_chunk.usage_metadata.cached_content_token_count or 0
+			prompt_image_tokens += last_chunk.usage_metadata.prompt_image_tokens or 0"""
+		# TODO: fix this
+		print(f"full response text: {full_response_text}")
+
+		usage = ChatInvokeUsage(
+			prompt_tokens=prompt_tokens,
+			completion_tokens=completion_tokens,
+			total_tokens=total_tokens,
+			prompt_cached_tokens=prompt_cached_tokens,
+			prompt_cache_creation_tokens=prompt_cache_creation_tokens,
+			prompt_image_tokens=prompt_image_tokens,
+		)
+
+		# Handle response parsing
+		if output_format is None:
+			raise ModelProviderError(
+				message='No output format provided',
+				status_code=500,
+				model=self.model,
+			)
+		else:
+			if full_response_text:
+				try:
+					text = full_response_text.strip()
+					if text.startswith('```json') and text.endswith('```'):
+						text = text[7:-3].strip()
+					elif text.startswith('```') and text.endswith('```'):
+						text = text[3:-3].strip()
+
+					# Parse the JSON text and validate with the Pydantic model
+					parsed_data = json.loads(text)
+					completion = output_format.model_validate(parsed_data)
+					print(type(completion))
+					print(f"completion: {completion}")
+
+					return ChatInvokeCompletion(
+						completion=completion,
+						usage=usage,
+					)
+				except (json.JSONDecodeError, ValueError) as e:
+					raise ModelProviderError(
+						message=f'Failed to parse or validate streaming response: {str(e)}',
+						status_code=500,
+						model=self.model,
+					) from e
+			else:
+				raise ModelProviderError(
+					message='No response text received from streaming',
+					status_code=500,
+					model=self.model,
+				)
+
 
 	async def ainvoke(
 		self, messages: list[BaseMessage], output_format: type[T] | None = None, **kwargs: Any
