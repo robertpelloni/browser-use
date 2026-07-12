@@ -2,11 +2,9 @@
 
 import asyncio
 import logging
-import re
 import time
-from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Self, Union, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 from urllib.parse import urlparse, urlunparse
 from uuid import UUID
 
@@ -14,9 +12,7 @@ import httpx
 from bubus import EventBus
 from cdp_use import CDPClient
 from cdp_use.cdp.fetch import AuthRequiredEvent, RequestPausedEvent
-from cdp_use.cdp.network import Cookie
 from cdp_use.cdp.target import SessionID, TargetID
-from cdp_use.cdp.target.commands import CreateTargetParameters
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from uuid_extensions import uuid7str
 
@@ -35,39 +31,31 @@ from browser_use.browser.events import (
 	AgentFocusChangedEvent,
 	BrowserConnectedEvent,
 	BrowserErrorEvent,
-	BrowserLaunchEvent,
 	BrowserLaunchResult,
 	BrowserReconnectedEvent,
 	BrowserReconnectingEvent,
 	BrowserStartEvent,
-	BrowserStateRequestEvent,
-	BrowserStopEvent,
-	BrowserStoppedEvent,
-	CloseTabEvent,
-	FileDownloadedEvent,
-	NavigateToUrlEvent,
-	NavigationCompleteEvent,
-	NavigationStartedEvent,
-	SwitchTabEvent,
-	TabClosedEvent,
-	TabCreatedEvent,
 )
 from browser_use.browser.profile import BrowserProfile, ProxySettings
-from browser_use.browser.views import BrowserStateSummary, TabInfo
-from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, TargetInfo
+from browser_use.browser.session_actor_api import BrowserSessionActorAPIMixin
+from browser_use.browser.session_cdp import BrowserSessionCDPMixin
+from browser_use.browser.session_dom import BrowserSessionDOMMixin
+from browser_use.browser.session_frames import BrowserSessionFramesMixin
+from browser_use.browser.session_highlights import BrowserSessionHighlightMixin
+from browser_use.browser.session_lifecycle import BrowserSessionLifecycleMixin
+from browser_use.browser.session_navigation import BrowserSessionNavigationMixin
+from browser_use.browser.session_screenshots import BrowserSessionScreenshotMixin
+from browser_use.browser.session_state import BrowserSessionStateMixin
+from browser_use.browser.session_tab_events import BrowserSessionTabEventsMixin
+from browser_use.browser.views import BrowserStateSummary
+from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.observability import observe_debug
-from browser_use.utils import _log_pretty_url, create_task_with_error_handling, is_new_tab_page
+from browser_use.utils import create_task_with_error_handling
 
 if TYPE_CHECKING:
-	from browser_use.actor.page import Page
 	from browser_use.browser.demo_mode import DemoMode
-	from browser_use.browser.watchdogs.captcha_watchdog import CaptchaWaitResult
 
 DEFAULT_BROWSER_PROFILE = BrowserProfile()
-
-_LOGGED_UNIQUE_SESSION_IDS = set()  # track unique session IDs that have been logged to make sure we always assign a unique enough id to new sessions and avoid ambiguity in logs
-red = '\033[91m'
-reset = '\033[0m'
 
 
 class Target(BaseModel):
@@ -103,7 +91,19 @@ class CDPSession(BaseModel):
 	_lifecycle_lock: Any = PrivateAttr(default=None)
 
 
-class BrowserSession(BaseModel):
+class BrowserSession(
+	BrowserSessionActorAPIMixin,
+	BrowserSessionCDPMixin,
+	BrowserSessionDOMMixin,
+	BrowserSessionFramesMixin,
+	BrowserSessionHighlightMixin,
+	BrowserSessionLifecycleMixin,
+	BrowserSessionNavigationMixin,
+	BrowserSessionScreenshotMixin,
+	BrowserSessionTabEventsMixin,
+	BrowserSessionStateMixin,
+	BaseModel,
+):
 	"""Event-driven browser session with backwards compatibility.
 
 	This class provides a 2-layer architecture:
@@ -472,65 +472,6 @@ class BrowserSession(BaseModel):
 
 		return list_chrome_profiles()
 
-	# Convenience properties for common browser settings
-	@property
-	def cdp_url(self) -> str | None:
-		"""CDP URL from browser profile."""
-		return self.browser_profile.cdp_url
-
-	@property
-	def is_local(self) -> bool:
-		"""Whether this is a local browser instance from browser profile."""
-		return self.browser_profile.is_local
-
-	@property
-	def is_cdp_connected(self) -> bool:
-		"""Check if the CDP WebSocket connection is alive and usable.
-
-		Returns True only if the root CDP client exists and its WebSocket is in OPEN state.
-		A dead/closing/closed WebSocket returns False, preventing handlers from dispatching
-		CDP commands that would hang until timeout on a broken connection.
-		"""
-		if self._cdp_client_root is None or self._cdp_client_root.ws is None:
-			return False
-		try:
-			from websockets.protocol import State
-
-			return self._cdp_client_root.ws.state is State.OPEN
-		except Exception:
-			return False
-
-	async def wait_if_captcha_solving(self, timeout: float | None = None) -> 'CaptchaWaitResult | None':
-		"""Wait if a captcha is currently being solved by the browser proxy.
-
-		Returns:
-			A CaptchaWaitResult if we had to wait, or None if no captcha was in progress.
-		"""
-		if self._captcha_watchdog is not None:
-			return await self._captcha_watchdog.wait_if_captcha_solving(timeout=timeout)
-		return None
-
-	@property
-	def is_reconnecting(self) -> bool:
-		"""Whether a WebSocket reconnection attempt is currently in progress."""
-		return self._reconnecting
-
-	@property
-	def cloud_browser(self) -> bool:
-		"""Whether to use cloud browser service from browser profile."""
-		return self.browser_profile.use_cloud
-
-	@property
-	def demo_mode(self) -> 'DemoMode | None':
-		"""Lazy init demo mode helper when enabled."""
-		if not self.browser_profile.demo_mode:
-			return None
-		if self._demo_mode is None:
-			from browser_use.browser.demo_mode import DemoMode
-
-			self._demo_mode = DemoMode(self)
-		return self._demo_mode
-
 	# Main shared event bus for all browser session + all watchdogs
 	event_bus: EventBus = Field(default_factory=EventBus)
 
@@ -548,6 +489,7 @@ class BrowserSession(BaseModel):
 	_cached_selector_map: dict[int, EnhancedDOMTreeNode] = PrivateAttr(default_factory=dict)
 	_downloaded_files: list[str] = PrivateAttr(default_factory=list)  # Track files downloaded during this session
 	_closed_popup_messages: list[str] = PrivateAttr(default_factory=list)  # Store messages from auto-closed JavaScript dialogs
+	_dialog_listeners_registered: set[str] = PrivateAttr(default_factory=set)
 
 	# Watchdogs
 	_crash_watchdog: Any | None = PrivateAttr(default=None)
@@ -561,6 +503,7 @@ class BrowserSession(BaseModel):
 	_screenshot_watchdog: Any | None = PrivateAttr(default=None)
 	_permissions_watchdog: Any | None = PrivateAttr(default=None)
 	_recording_watchdog: Any | None = PrivateAttr(default=None)
+	_har_recording_watchdog: Any | None = PrivateAttr(default=None)
 	_captcha_watchdog: Any | None = PrivateAttr(default=None)
 	_watchdogs_attached: bool = PrivateAttr(default=False)
 
@@ -579,188 +522,13 @@ class BrowserSession(BaseModel):
 
 	_logger: Any = PrivateAttr(default=None)
 
-	@property
-	def logger(self) -> Any:
-		"""Get instance-specific logger with session ID in the name"""
-		# **regenerate it every time** because our id and str(self) can change as browser connection state changes
-		# if self._logger is None or not self._cdp_client_root:
-		# 	self._logger = logging.getLogger(f'browser_use.{self}')
-		return logging.getLogger(f'browser_use.{self}')
-
-	@cached_property
-	def _id_for_logs(self) -> str:
-		"""Get human-friendly semi-unique identifier for differentiating different BrowserSession instances in logs"""
-		str_id = self.id[-4:]  # default to last 4 chars of truly random uuid, less helpful than cdp port but always unique enough
-		port_number = (self.cdp_url or 'no-cdp').rsplit(':', 1)[-1].split('/', 1)[0].strip()
-		port_is_random = not port_number.startswith('922')
-		port_is_unique_enough = port_number not in _LOGGED_UNIQUE_SESSION_IDS
-		if port_number and port_number.isdigit() and port_is_random and port_is_unique_enough:
-			# if cdp port is random/unique enough to identify this session, use it as our id in logs
-			_LOGGED_UNIQUE_SESSION_IDS.add(port_number)
-			str_id = port_number
-		return str_id
-
-	@property
-	def _tab_id_for_logs(self) -> str:
-		return self.agent_focus_target_id[-2:] if self.agent_focus_target_id else f'{red}--{reset}'
-
-	def __repr__(self) -> str:
-		return f'BrowserSession🅑 {self._id_for_logs} 🅣 {self._tab_id_for_logs} (cdp_url={self.cdp_url}, profile={self.browser_profile})'
-
-	def __str__(self) -> str:
-		return f'BrowserSession🅑 {self._id_for_logs} 🅣 {self._tab_id_for_logs}'
-
-	async def reset(self) -> None:
-		"""Clear all cached CDP sessions with proper cleanup."""
-
-		# Suppress auto-reconnect callback during teardown
-		self._intentional_stop = True
-		# Cancel any in-flight reconnection task
-		if self._reconnect_task and not self._reconnect_task.done():
-			self._reconnect_task.cancel()
-			self._reconnect_task = None
-		self._reconnecting = False
-		self._reconnect_event.set()  # unblock any waiters
-
-		cdp_status = 'connected' if self._cdp_client_root else 'not connected'
-		session_mgr_status = 'exists' if self.session_manager else 'None'
-		self.logger.debug(
-			f'🔄 Resetting browser session (CDP: {cdp_status}, SessionManager: {session_mgr_status}, '
-			f'focus: {self.agent_focus_target_id[-4:] if self.agent_focus_target_id else "None"})'
-		)
-
-		# Clear session manager (which owns _targets, _sessions, _target_sessions)
-		if self.session_manager:
-			await self.session_manager.clear()
-			self.session_manager = None
-
-		# Close CDP WebSocket before clearing to prevent stale event handlers
-		if self._cdp_client_root:
-			try:
-				await self._cdp_client_root.stop()
-				self.logger.debug('Closed CDP client WebSocket during reset')
-			except Exception as e:
-				self.logger.debug(f'Error closing CDP client during reset: {e}')
-
-		self._cdp_client_root = None  # type: ignore
-		self._cached_browser_state_summary = None
-		self._cached_selector_map.clear()
-		self._downloaded_files.clear()
-
-		self.agent_focus_target_id = None
-		if self.is_local:
-			self.browser_profile.cdp_url = None
-
-		self._crash_watchdog = None
-		self._downloads_watchdog = None
-		self._aboutblank_watchdog = None
-		self._security_watchdog = None
-		self._storage_state_watchdog = None
-		self._local_browser_watchdog = None
-		self._default_action_watchdog = None
-		self._dom_watchdog = None
-		self._screenshot_watchdog = None
-		self._permissions_watchdog = None
-		self._recording_watchdog = None
-		self._captcha_watchdog = None
-		self._watchdogs_attached = False
-		if self._demo_mode:
-			self._demo_mode.reset()
-			self._demo_mode = None
-
-		self._intentional_stop = False
-		self.logger.info('✅ Browser session reset complete')
-
-	def model_post_init(self, __context) -> None:
-		"""Register event handlers after model initialization."""
-		self._connection_lock = asyncio.Lock()
-		# Initialize reconnect event as set (no reconnection pending)
-		self._reconnect_event = asyncio.Event()
-		self._reconnect_event.set()
-
-		# Check if handlers are already registered to prevent duplicates
-		from browser_use.browser.watchdog_base import BaseWatchdog
-
-		start_handlers = self.event_bus.handlers.get('BrowserStartEvent', [])
-		start_handler_names = [getattr(h, '__name__', str(h)) for h in start_handlers]
-
-		if any('on_BrowserStartEvent' in name for name in start_handler_names):
-			raise RuntimeError(
-				'[BrowserSession] Duplicate handler registration attempted! '
-				'on_BrowserStartEvent is already registered. '
-				'This likely means BrowserSession was initialized multiple times with the same EventBus.'
-			)
-
-		BaseWatchdog.attach_handler_to_session(self, BrowserStartEvent, self.on_BrowserStartEvent)
-		BaseWatchdog.attach_handler_to_session(self, BrowserStopEvent, self.on_BrowserStopEvent)
-		BaseWatchdog.attach_handler_to_session(self, NavigateToUrlEvent, self.on_NavigateToUrlEvent)
-		BaseWatchdog.attach_handler_to_session(self, SwitchTabEvent, self.on_SwitchTabEvent)
-		BaseWatchdog.attach_handler_to_session(self, TabCreatedEvent, self.on_TabCreatedEvent)
-		BaseWatchdog.attach_handler_to_session(self, TabClosedEvent, self.on_TabClosedEvent)
-		BaseWatchdog.attach_handler_to_session(self, AgentFocusChangedEvent, self.on_AgentFocusChangedEvent)
-		BaseWatchdog.attach_handler_to_session(self, FileDownloadedEvent, self.on_FileDownloadedEvent)
-		BaseWatchdog.attach_handler_to_session(self, CloseTabEvent, self.on_CloseTabEvent)
-
-	@observe_debug(ignore_input=True, ignore_output=True, name='browser_session_start')
-	async def start(self) -> None:
-		"""Start the browser session."""
-		start_event = self.event_bus.dispatch(BrowserStartEvent())
-		await start_event
-		# Ensure any exceptions from the event handler are propagated
-		await start_event.event_result(raise_if_any=True, raise_if_none=False)
-
-	async def kill(self) -> None:
-		"""Kill the browser session and reset all state."""
-		self._intentional_stop = True
-		self.logger.debug('🛑 kill() called - stopping browser with force=True and resetting state')
-
-		# First save storage state while CDP is still connected
-		from browser_use.browser.events import SaveStorageStateEvent
-
-		save_event = self.event_bus.dispatch(SaveStorageStateEvent())
-		await save_event
-
-		# Dispatch stop event to kill the browser
-		await self.event_bus.dispatch(BrowserStopEvent(force=True))
-		# Stop the event bus
-		await self.event_bus.stop(clear=True, timeout=5)
-		# Reset all state
-		await self.reset()
-		# Create fresh event bus
-		self.event_bus = EventBus()
-
-	async def stop(self) -> None:
-		"""Stop the browser session without killing the browser process.
-
-		This clears event buses and cached state but keeps the browser alive.
-		Useful when you want to clean up resources but plan to reconnect later.
-		"""
-		self._intentional_stop = True
-		self.logger.debug('⏸️  stop() called - stopping browser gracefully (force=False) and resetting state')
-
-		# First save storage state while CDP is still connected
-		from browser_use.browser.events import SaveStorageStateEvent
-
-		save_event = self.event_bus.dispatch(SaveStorageStateEvent())
-		await save_event
-
-		# Now dispatch BrowserStopEvent to notify watchdogs
-		await self.event_bus.dispatch(BrowserStopEvent(force=False))
-
-		# Stop the event bus
-		await self.event_bus.stop(clear=True, timeout=5)
-		# Reset all state
-		await self.reset()
-		# Create fresh event bus
-		self.event_bus = EventBus()
-
-	async def close(self) -> None:
-		"""Alias for stop()."""
-		await self.stop()
-
-	@observe_debug(ignore_input=True, ignore_output=True, name='browser_start_event_handler')
 	async def on_BrowserStartEvent(self, event: BrowserStartEvent) -> dict[str, str]:
-		"""Handle browser start request.
+		"""Compatibility adapter for browser start events."""
+		return await self.start_direct()
+
+	@observe_debug(ignore_input=True, ignore_output=True, name='browser_start_direct')
+	async def start_direct(self) -> dict[str, str]:
+		"""Start/connect to the browser.
 
 		Returns:
 			Dict with 'cdp_url' key containing the CDP URL
@@ -770,7 +538,7 @@ class BrowserSession(BaseModel):
 		- If you need to reset state, call stop() or kill() first
 		"""
 
-		# Initialize and attach all watchdogs FIRST so LocalBrowserWatchdog can handle BrowserLaunchEvent
+		# Initialize and attach all watchdogs FIRST so the local browser launcher is available.
 		await self.attach_all_watchdogs()
 
 		try:
@@ -790,14 +558,10 @@ class BrowserSession(BaseModel):
 					except CloudBrowserError as e:
 						raise CloudBrowserError(f'Failed to create cloud browser: {e}')
 				elif self.is_local:
-					# Launch local browser using event-driven approach
-					launch_event = self.event_bus.dispatch(BrowserLaunchEvent())
-					await launch_event
-
-					# Get the CDP URL from LocalBrowserWatchdog handler result
-					launch_result: BrowserLaunchResult = cast(
-						BrowserLaunchResult, await launch_event.event_result(raise_if_none=True, raise_if_any=True)
-					)
+					local_browser_watchdog = self._local_browser_watchdog
+					if local_browser_watchdog is None:
+						raise RuntimeError('Local browser launch service is not attached to this browser session.')
+					launch_result: BrowserLaunchResult = await local_browser_watchdog.launch_browser()
 					self.browser_profile.cdp_url = launch_result.cdp_url
 				else:
 					raise ValueError('Got BrowserSession(is_local=False) but no cdp_url was provided to connect to!')
@@ -838,10 +602,13 @@ class BrowserSession(BaseModel):
 						)
 					assert self.cdp_client is not None
 
-					# Notify that browser is connected (single place)
-					# Ensure BrowserConnected handlers (storage_state restore) complete before
-					# start() returns so cookies/storage are applied before navigation.
-					await self.event_bus.dispatch(BrowserConnectedEvent(cdp_url=self.cdp_url))
+					# Browser-connected services are part of direct startup now. The event is
+					# retained as a compatibility notification for external listeners.
+					await self._initialize_browser_connected_services_direct()
+					try:
+						await self.event_bus.dispatch(BrowserConnectedEvent(cdp_url=self.cdp_url))
+					except Exception as exc:
+						self.logger.debug(f'BrowserConnectedEvent compatibility notification failed: {type(exc).__name__}: {exc}')
 
 					if self.browser_profile.demo_mode:
 						try:
@@ -877,559 +644,6 @@ class BrowserSession(BaseModel):
 					'         Try: Browser(use_cloud=True)  |  Get an API key: https://cloud.browser-use.com?utm_source=oss&utm_medium=browser_launch_failure'
 				)
 			raise
-
-	async def on_NavigateToUrlEvent(self, event: NavigateToUrlEvent) -> None:
-		"""Handle navigation requests - core browser functionality."""
-		self.logger.debug(f'[on_NavigateToUrlEvent] Received NavigateToUrlEvent: url={event.url}, new_tab={event.new_tab}')
-		if not self.agent_focus_target_id:
-			self.logger.warning('Cannot navigate - browser not connected')
-			return
-
-		target_id = None
-		current_target_id = self.agent_focus_target_id
-
-		# If new_tab=True but we're already in a new tab, set new_tab=False
-		current_target = self.session_manager.get_target(current_target_id)
-		if event.new_tab and is_new_tab_page(current_target.url):
-			self.logger.debug(f'[on_NavigateToUrlEvent] Already on blank tab ({current_target.url}), reusing')
-			event.new_tab = False
-
-		try:
-			# Find or create target for navigation
-			self.logger.debug(f'[on_NavigateToUrlEvent] Processing new_tab={event.new_tab}')
-
-			if event.new_tab:
-				page_targets = self.session_manager.get_all_page_targets()
-				self.logger.debug(f'[on_NavigateToUrlEvent] Found {len(page_targets)} existing tabs')
-
-				# Look for existing about:blank tab that's not the current one
-				for idx, target in enumerate(page_targets):
-					self.logger.debug(f'[on_NavigateToUrlEvent] Tab {idx}: url={target.url}, targetId={target.target_id}')
-					if target.url == 'about:blank' and target.target_id != current_target_id:
-						target_id = target.target_id
-						self.logger.debug(f'Reusing existing about:blank tab #{target_id[-4:]}')
-						break
-
-				# Create new tab if no reusable one found
-				if not target_id:
-					self.logger.debug('[on_NavigateToUrlEvent] No reusable about:blank tab found, creating new tab...')
-					try:
-						target_id = await self._cdp_create_new_page('about:blank')
-						self.logger.debug(f'Created new tab #{target_id[-4:]}')
-						# Dispatch TabCreatedEvent for new tab
-						await self.event_bus.dispatch(TabCreatedEvent(target_id=target_id, url='about:blank'))
-					except Exception as e:
-						self.logger.error(f'[on_NavigateToUrlEvent] Failed to create new tab: {type(e).__name__}: {e}')
-						# Fall back to using current tab
-						target_id = current_target_id
-						self.logger.warning(f'[on_NavigateToUrlEvent] Falling back to current tab #{target_id[-4:]}')
-			else:
-				# Use current tab
-				target_id = target_id or current_target_id
-
-			# Switch to target tab if needed (for both new_tab=True and new_tab=False)
-			if self.agent_focus_target_id is None or self.agent_focus_target_id != target_id:
-				self.logger.debug(
-					f'[on_NavigateToUrlEvent] Switching to target tab {target_id[-4:]} (current: {self.agent_focus_target_id[-4:] if self.agent_focus_target_id else "none"})'
-				)
-				# Activate target (bring to foreground)
-				await self.event_bus.dispatch(SwitchTabEvent(target_id=target_id))
-			else:
-				self.logger.debug(f'[on_NavigateToUrlEvent] Already on target tab {target_id[-4:]}, skipping SwitchTabEvent')
-
-			assert self.agent_focus_target_id is not None and self.agent_focus_target_id == target_id, (
-				'Agent focus not updated to new target_id after SwitchTabEvent should have switched to it'
-			)
-
-			# Dispatch navigation started
-			await self.event_bus.dispatch(NavigationStartedEvent(target_id=target_id, url=event.url))
-
-			# Navigate to URL with proper lifecycle waiting
-			await self._navigate_and_wait(
-				event.url,
-				target_id,
-				timeout=event.timeout_ms / 1000 if event.timeout_ms is not None else None,
-				wait_until=event.wait_until,
-				nav_timeout=event.event_timeout,
-			)
-
-			# Close any extension options pages that might have opened
-			await self._close_extension_options_pages()
-
-			# Dispatch navigation complete
-			self.logger.debug(f'Dispatching NavigationCompleteEvent for {event.url} (tab #{target_id[-4:]})')
-			await self.event_bus.dispatch(
-				NavigationCompleteEvent(
-					target_id=target_id,
-					url=event.url,
-					status=None,  # CDP doesn't provide status directly
-				)
-			)
-			await self.event_bus.dispatch(AgentFocusChangedEvent(target_id=target_id, url=event.url))
-
-			# Note: These should be handled by dedicated watchdogs:
-			# - Security checks (security_watchdog)
-			# - Page health checks (crash_watchdog)
-			# - Dialog handling (dialog_watchdog)
-			# - Download handling (downloads_watchdog)
-			# - DOM rebuilding (dom_watchdog)
-
-		except Exception as e:
-			self.logger.error(f'Navigation failed: {type(e).__name__}: {e}')
-			# target_id might be unbound if exception happens early
-			if 'target_id' in locals() and target_id:
-				await self.event_bus.dispatch(
-					NavigationCompleteEvent(
-						target_id=target_id,
-						url=event.url,
-						error_message=f'{type(e).__name__}: {e}',
-					)
-				)
-				await self.event_bus.dispatch(AgentFocusChangedEvent(target_id=target_id, url=event.url))
-			raise
-
-	async def _navigate_and_wait(
-		self,
-		url: str,
-		target_id: str,
-		timeout: float | None = None,
-		wait_until: str = 'load',
-		nav_timeout: float | None = None,
-	) -> None:
-		"""Navigate to URL and wait for page readiness using CDP lifecycle events.
-
-		Polls stored lifecycle events (registered once per session in SessionManager).
-		wait_until controls the minimum acceptable signal: 'commit', 'domcontentloaded', 'load', 'networkidle'.
-		nav_timeout controls the timeout for the CDP Page.navigate() call itself (defaults to 20.0s).
-		"""
-		cdp_session = await self.get_or_create_cdp_session(target_id, focus=False)
-
-		if timeout is None:
-			target = self.session_manager.get_target(target_id)
-			current_url = target.url
-			same_domain = (
-				url.split('/')[2] == current_url.split('/')[2]
-				if url.startswith('http') and current_url.startswith('http')
-				else False
-			)
-			timeout = 3.0 if same_domain else 8.0
-
-		nav_start_time = asyncio.get_event_loop().time()
-
-		# Wrap Page.navigate() with timeout — heavy sites can block here for 10s+
-		# Use nav_timeout parameter if provided, otherwise default to 20.0
-		if nav_timeout is None:
-			nav_timeout = 20.0
-		try:
-			nav_result = await asyncio.wait_for(
-				cdp_session.cdp_client.send.Page.navigate(
-					params={'url': url, 'transitionType': 'address_bar'},
-					session_id=cdp_session.session_id,
-				),
-				timeout=nav_timeout,
-			)
-		except TimeoutError:
-			duration_ms = (asyncio.get_event_loop().time() - nav_start_time) * 1000
-			raise RuntimeError(f'Page.navigate() timed out after {nav_timeout}s ({duration_ms:.0f}ms) for {url}')
-
-		if nav_result.get('errorText'):
-			raise RuntimeError(f'Navigation failed: {nav_result["errorText"]}')
-
-		if wait_until == 'commit':
-			duration_ms = (asyncio.get_event_loop().time() - nav_start_time) * 1000
-			self.logger.debug(f'✅ Page ready for {url} (commit, {duration_ms:.0f}ms)')
-			return
-
-		navigation_id = nav_result.get('loaderId')
-		start_time = asyncio.get_event_loop().time()
-		seen_events = []
-
-		if not hasattr(cdp_session, '_lifecycle_events'):
-			raise RuntimeError(
-				f'❌ Lifecycle monitoring not enabled for {cdp_session.target_id[:8]}! '
-				f'This is a bug - SessionManager should have initialized it. '
-				f'Session: {cdp_session}'
-			)
-
-		# Acceptable events by readiness level (higher is always acceptable)
-		acceptable_events: set[str] = {'networkIdle'}
-		if wait_until in ('load', 'domcontentloaded'):
-			acceptable_events.add('load')
-		if wait_until == 'domcontentloaded':
-			acceptable_events.add('DOMContentLoaded')
-
-		poll_interval = 0.05
-		while (asyncio.get_event_loop().time() - start_time) < timeout:
-			try:
-				for event_data in list(cdp_session._lifecycle_events):
-					event_name = event_data.get('name')
-					event_loader_id = event_data.get('loaderId')
-
-					event_str = f'{event_name}(loader={event_loader_id[:8] if event_loader_id else "none"})'
-					if event_str not in seen_events:
-						seen_events.append(event_str)
-
-					if event_loader_id and navigation_id and event_loader_id != navigation_id:
-						continue
-
-					if event_name in acceptable_events:
-						duration_ms = (asyncio.get_event_loop().time() - nav_start_time) * 1000
-						self.logger.debug(f'✅ Page ready for {url} ({event_name}, {duration_ms:.0f}ms)')
-						return
-
-			except Exception as e:
-				self.logger.debug(f'Error polling lifecycle events: {e}')
-
-			await asyncio.sleep(poll_interval)
-
-		duration_ms = (asyncio.get_event_loop().time() - nav_start_time) * 1000
-		if not seen_events:
-			self.logger.error(
-				f'❌ No lifecycle events received for {url} after {duration_ms:.0f}ms! '
-				f'Monitoring may have failed. Target: {cdp_session.target_id[:8]}'
-			)
-		else:
-			self.logger.warning(f'⚠️ Page readiness timeout ({timeout}s, {duration_ms:.0f}ms) for {url}')
-
-	async def on_SwitchTabEvent(self, event: SwitchTabEvent) -> TargetID:
-		"""Handle tab switching - core browser functionality."""
-		if not self.agent_focus_target_id:
-			raise RuntimeError('Cannot switch tabs - browser not connected')
-
-		# Get all page targets
-		page_targets = self.session_manager.get_all_page_targets()
-		if event.target_id is None:
-			# Most recently opened page
-			if page_targets:
-				# Update the target id to be the id of the most recently opened page, then proceed to switch to it
-				event.target_id = page_targets[-1].target_id
-			else:
-				# No pages open at all, create a new one (handles switching to it automatically)
-				assert self._cdp_client_root is not None, 'CDP client root not initialized - browser may not be connected yet'
-				new_target = await self._cdp_client_root.send.Target.createTarget(params={'url': 'about:blank'})
-				target_id = new_target['targetId']
-				# Don't await, these may circularly trigger SwitchTabEvent and could deadlock, dispatch to enqueue and return
-				self.event_bus.dispatch(TabCreatedEvent(url='about:blank', target_id=target_id))
-				self.event_bus.dispatch(AgentFocusChangedEvent(target_id=target_id, url='about:blank'))
-				return target_id
-
-		# Switch to the target
-		assert event.target_id is not None, 'target_id must be set at this point'
-		# Ensure session exists and update agent focus (only for page/tab targets)
-		cdp_session = await self.get_or_create_cdp_session(target_id=event.target_id, focus=True)
-
-		# Visually switch to the tab in the browser
-		# The Force Background Tab extension prevents Chrome from auto-switching when links create new tabs,
-		# but we still want the agent to be able to explicitly switch tabs when needed
-		await cdp_session.cdp_client.send.Target.activateTarget(params={'targetId': event.target_id})
-
-		# Get target to access url
-		target = self.session_manager.get_target(event.target_id)
-
-		# dispatch focus changed event
-		await self.event_bus.dispatch(
-			AgentFocusChangedEvent(
-				target_id=target.target_id,
-				url=target.url,
-			)
-		)
-		return target.target_id
-
-	async def on_CloseTabEvent(self, event: CloseTabEvent) -> None:
-		"""Handle tab closure - update focus if needed."""
-		try:
-			# Dispatch tab closed event
-			await self.event_bus.dispatch(TabClosedEvent(target_id=event.target_id))
-
-			# Try to close the target, but don't fail if it's already closed
-			try:
-				cdp_session = await self.get_or_create_cdp_session(target_id=None, focus=False)
-				await cdp_session.cdp_client.send.Target.closeTarget(params={'targetId': event.target_id})
-			except Exception as e:
-				self.logger.debug(f'Target may already be closed: {e}')
-		except Exception as e:
-			self.logger.warning(f'Error during tab close cleanup: {e}')
-
-	async def on_TabCreatedEvent(self, event: TabCreatedEvent) -> None:
-		"""Handle tab creation - apply viewport settings to new tab."""
-		# Note: Tab switching prevention is handled by the Force Background Tab extension
-		# The extension automatically keeps focus on the current tab when new tabs are created
-
-		# Apply viewport settings if configured
-		if self.browser_profile.viewport and not self.browser_profile.no_viewport:
-			try:
-				viewport_width = self.browser_profile.viewport.width
-				viewport_height = self.browser_profile.viewport.height
-				device_scale_factor = self.browser_profile.device_scale_factor or 1.0
-
-				self.logger.info(
-					f'Setting viewport to {viewport_width}x{viewport_height} with device scale factor {device_scale_factor} whereas original device scale factor was {self.browser_profile.device_scale_factor}'
-				)
-				# Use the helper method with the new tab's target_id
-				await self._cdp_set_viewport(viewport_width, viewport_height, device_scale_factor, target_id=event.target_id)
-
-				self.logger.debug(f'Applied viewport {viewport_width}x{viewport_height} to tab {event.target_id[-8:]}')
-			except Exception as e:
-				self.logger.warning(f'Failed to set viewport for new tab {event.target_id[-8:]}: {e}')
-
-	async def on_TabClosedEvent(self, event: TabClosedEvent) -> None:
-		"""Handle tab closure - update focus if needed."""
-		if not self.agent_focus_target_id:
-			return
-
-		# Get current tab index
-		current_target_id = self.agent_focus_target_id
-
-		# If the closed tab was the current one, find a new target
-		if current_target_id == event.target_id:
-			await self.event_bus.dispatch(SwitchTabEvent(target_id=None))
-
-	async def on_AgentFocusChangedEvent(self, event: AgentFocusChangedEvent) -> None:
-		"""Handle agent focus change - update focus and clear cache."""
-		self.logger.debug(f'🔄 AgentFocusChangedEvent received: target_id=...{event.target_id[-4:]} url={event.url}')
-
-		# Clear cached DOM state since focus changed
-		if self._dom_watchdog:
-			self._dom_watchdog.clear_cache()
-
-		# Clear cached browser state
-		self._cached_browser_state_summary = None
-		self._cached_selector_map.clear()
-		self.logger.debug('🔄 Cached browser state cleared')
-
-		# Update agent focus if a specific target_id is provided (only for page/tab targets)
-		if event.target_id:
-			# Ensure session exists and update agent focus (validates target_type internally)
-			await self.get_or_create_cdp_session(target_id=event.target_id, focus=True)
-
-			# Apply viewport settings to the newly focused tab
-			if self.browser_profile.viewport and not self.browser_profile.no_viewport:
-				try:
-					viewport_width = self.browser_profile.viewport.width
-					viewport_height = self.browser_profile.viewport.height
-					device_scale_factor = self.browser_profile.device_scale_factor or 1.0
-
-					# Use the helper method with the current tab's target_id
-					await self._cdp_set_viewport(viewport_width, viewport_height, device_scale_factor, target_id=event.target_id)
-
-					self.logger.debug(f'Applied viewport {viewport_width}x{viewport_height} to tab {event.target_id[-8:]}')
-				except Exception as e:
-					self.logger.warning(f'Failed to set viewport for tab {event.target_id[-8:]}: {e}')
-		else:
-			raise RuntimeError('AgentFocusChangedEvent received with no target_id for newly focused tab')
-
-	async def on_FileDownloadedEvent(self, event: FileDownloadedEvent) -> None:
-		"""Track downloaded files during this session."""
-		self.logger.debug(f'FileDownloadedEvent received: {event.file_name} at {event.path}')
-		if event.path and event.path not in self._downloaded_files:
-			self._downloaded_files.append(event.path)
-			self.logger.info(f'📁 Tracked download: {event.file_name} ({len(self._downloaded_files)} total downloads in session)')
-		else:
-			if not event.path:
-				self.logger.warning(f'FileDownloadedEvent has no path: {event}')
-			else:
-				self.logger.debug(f'File already tracked: {event.path}')
-
-	def _cloud_session_id_from_cdp_url(self) -> str | None:
-		"""Derive cloud browser session ID from a Browser Use CDP URL."""
-		if not self.cdp_url:
-			return None
-		host = urlparse(self.cdp_url).hostname or ''
-		match = re.match(r'^([0-9a-fA-F-]{36})\.cdp\d+\.browser-use\.com$', host)
-		return match.group(1) if match else None
-
-	async def on_BrowserStopEvent(self, event: BrowserStopEvent) -> None:
-		"""Handle browser stop request."""
-
-		try:
-			# Check if we should keep the browser alive
-			if self.browser_profile.keep_alive and not event.force:
-				self.event_bus.dispatch(BrowserStoppedEvent(reason='Kept alive due to keep_alive=True'))
-				return
-
-			# Clean up cloud browser session for both:
-			# 1) native use_cloud sessions (current_session_id set by create_browser)
-			# 2) reconnected cdp_url sessions (derive UUID from host)
-			cloud_session_id = self._cloud_browser_client.current_session_id or self._cloud_session_id_from_cdp_url()
-			if cloud_session_id:
-				try:
-					await self._cloud_browser_client.stop_browser(cloud_session_id)
-					self.logger.info(f'🌤️ Cloud browser session cleaned up: {cloud_session_id}')
-				except Exception as e:
-					self.logger.debug(f'Failed to cleanup cloud browser session {cloud_session_id}: {e}')
-				finally:
-					# Always close the httpx client to free connection pool memory
-					try:
-						await self._cloud_browser_client.close()
-					except Exception:
-						pass
-
-			# Clear CDP session cache before stopping
-			self.logger.info(
-				f'📢 on_BrowserStopEvent - Calling reset() (force={event.force}, keep_alive={self.browser_profile.keep_alive})'
-			)
-			await self.reset()
-
-			# Reset state
-			if self.is_local:
-				self.browser_profile.cdp_url = None
-
-			# Notify stop and wait for all handlers to complete
-			# LocalBrowserWatchdog listens for BrowserStopEvent and dispatches BrowserKillEvent
-			stop_event = self.event_bus.dispatch(BrowserStoppedEvent(reason='Stopped by request'))
-			await stop_event
-
-		except Exception as e:
-			self.event_bus.dispatch(
-				BrowserErrorEvent(
-					error_type='BrowserStopEventError',
-					message=f'Failed to stop browser: {type(e).__name__} {e}',
-					details={'cdp_url': self.cdp_url, 'is_local': self.is_local},
-				)
-			)
-
-	# region - ========== CDP-based replacements for browser_context operations ==========
-	@property
-	def cdp_client(self) -> CDPClient:
-		"""Get the cached root CDP cdp_session.cdp_client. The client is created and started in self.connect()."""
-		assert self._cdp_client_root is not None, 'CDP client not initialized - browser may not be connected yet'
-		return self._cdp_client_root
-
-	async def new_page(self, url: str | None = None) -> 'Page':
-		"""Create a new page (tab)."""
-		from cdp_use.cdp.target.commands import CreateTargetParameters
-
-		params: CreateTargetParameters = {'url': url or 'about:blank'}
-		result = await self.cdp_client.send.Target.createTarget(params)
-
-		target_id = result['targetId']
-
-		# Import here to avoid circular import
-		from browser_use.actor.page import Page as Target
-
-		return Target(self, target_id)
-
-	async def get_current_page(self) -> 'Page | None':
-		"""Get the current page as an actor Page."""
-		target_info = await self.get_current_target_info()
-
-		if not target_info:
-			return None
-
-		from browser_use.actor.page import Page as Target
-
-		return Target(self, target_info['targetId'])
-
-	async def must_get_current_page(self) -> 'Page':
-		"""Get the current page as an actor Page."""
-		page = await self.get_current_page()
-		if not page:
-			raise RuntimeError('No current target found')
-
-		return page
-
-	async def get_pages(self) -> list['Page']:
-		"""Get all available pages using SessionManager (source of truth)."""
-		# Import here to avoid circular import
-		from browser_use.actor.page import Page as PageActor
-
-		page_targets = self.session_manager.get_all_page_targets() if self.session_manager else []
-
-		targets = []
-		for target in page_targets:
-			targets.append(PageActor(self, target.target_id))
-
-		return targets
-
-	def get_focused_target(self) -> 'Target | None':
-		"""Get the target that currently has agent focus.
-
-		Returns:
-			Target object if agent has focus, None otherwise.
-		"""
-		if not self.session_manager:
-			return None
-		return self.session_manager.get_focused_target()
-
-	def get_page_targets(self) -> list['Target']:
-		"""Get all page/tab targets (excludes iframes, workers, etc.).
-
-		Returns:
-			List of Target objects for all page/tab targets.
-		"""
-		if not self.session_manager:
-			return []
-		return self.session_manager.get_all_page_targets()
-
-	async def close_page(self, page: 'Union[Page, str]') -> None:
-		"""Close a page by Page object or target ID."""
-		from cdp_use.cdp.target.commands import CloseTargetParameters
-
-		# Import here to avoid circular import
-		from browser_use.actor.page import Page as Target
-
-		if isinstance(page, Target):
-			target_id = page._target_id
-		else:
-			target_id = str(page)
-
-		params: CloseTargetParameters = {'targetId': target_id}
-		await self.cdp_client.send.Target.closeTarget(params)
-
-	async def cookies(self) -> list['Cookie']:
-		"""Get cookies, optionally filtered by URLs."""
-
-		result = await self.cdp_client.send.Storage.getCookies()
-		return result['cookies']
-
-	async def clear_cookies(self) -> None:
-		"""Clear all cookies."""
-		await self.cdp_client.send.Network.clearBrowserCookies()
-
-	async def export_storage_state(self, output_path: str | Path | None = None) -> dict[str, Any]:
-		"""Export all browser cookies and storage to storage_state format.
-
-		Extracts decrypted cookies via CDP, bypassing keychain encryption.
-
-		Args:
-			output_path: Optional path to save storage_state.json. If None, returns dict only.
-
-		Returns:
-			Storage state dict with cookies in Playwright format.
-
-		"""
-		from pathlib import Path
-
-		# Get all cookies using Storage.getCookies (returns decrypted cookies from all domains)
-		cookies = await self._cdp_get_cookies()
-
-		# Convert CDP cookie format to Playwright storage_state format
-		storage_state = {
-			'cookies': [
-				{
-					'name': c['name'],
-					'value': c['value'],
-					'domain': c['domain'],
-					'path': c['path'],
-					'expires': c.get('expires', -1),
-					'httpOnly': c.get('httpOnly', False),
-					'secure': c.get('secure', False),
-					'sameSite': c.get('sameSite', 'Lax'),
-				}
-				for c in cookies
-			],
-			'origins': [],  # Could add localStorage/sessionStorage extraction if needed
-		}
-
-		if output_path:
-			import json
-
-			output_file = Path(output_path).expanduser().resolve()
-			output_file.parent.mkdir(parents=True, exist_ok=True)
-			output_file.write_text(json.dumps(storage_state, indent=2, ensure_ascii=False), encoding='utf-8')
-			self.logger.info(f'💾 Exported {len(cookies)} cookies to {output_file}')
-
-		return storage_state
 
 	async def get_or_create_cdp_session(self, target_id: TargetID | None = None, focus: bool = True) -> CDPSession:
 		"""Get CDP session for a target from the event-driven pool.
@@ -1618,20 +832,18 @@ class BrowserSession(BaseModel):
 				self.logger.debug('⚠️ Cached browser state has 0 interactive elements, fetching fresh state')
 				# Fall through to fetch fresh state
 
-		# Dispatch the event and wait for result
-		event: BrowserStateRequestEvent = cast(
-			BrowserStateRequestEvent,
-			self.event_bus.dispatch(
-				BrowserStateRequestEvent(
-					include_dom=True,
-					include_screenshot=include_screenshot,
-					include_recent_events=include_recent_events,
-				)
-			),
-		)
+		dom_watchdog = self._dom_watchdog
+		if dom_watchdog is None:
+			await self.attach_all_watchdogs()
+			dom_watchdog = self._dom_watchdog
+		if dom_watchdog is None:
+			raise RuntimeError('DOM state service is not attached to this browser session.')
 
-		# The handler returns the BrowserStateSummary directly
-		result = await event.event_result(raise_if_none=True, raise_if_any=True)
+		result = await dom_watchdog.get_browser_state_summary(
+			include_dom=True,
+			include_screenshot=include_screenshot,
+			include_recent_events=include_recent_events,
+		)
 		assert result is not None and result.dom_state is not None
 		return result
 
@@ -1644,10 +856,7 @@ class BrowserSession(BaseModel):
 
 	async def attach_all_watchdogs(self) -> None:
 		"""Initialize and attach all watchdogs with explicit handler registration."""
-		# Prevent duplicate watchdog attachment
-		if self._watchdogs_attached:
-			self.logger.debug('Watchdogs already attached, skipping duplicate attachment')
-			return
+		from browser_use.browser.watchdogs.attachment import attach_all_watchdogs
 
 		from browser_use.browser.watchdogs.aboutblank_watchdog import AboutBlankWatchdog
 		from browser_use.browser.watchdogs.captcha_watchdog import CaptchaWatchdog
@@ -1948,11 +1157,17 @@ class BrowserSession(BaseModel):
 				if target.title == 'Unknown title':
 					self.logger.warning('Target created but title is unknown (may be normal for about:blank)')
 
-			# Dispatch TabCreatedEvent for all initial tabs (so watchdogs can initialize)
-			for idx, target in enumerate(page_targets_from_manager):
-				target_url = target.url
-				self.logger.debug(f'Dispatching TabCreatedEvent for initial tab {idx}: {target_url}')
-				self.event_bus.dispatch(TabCreatedEvent(url=target_url, target_id=target.target_id))
+			# Initialize per-target services directly. The event remains a compatibility notification.
+			if page_targets_from_manager:
+				for idx, target in enumerate(page_targets_from_manager):
+					target_url = target.url
+					self.logger.debug(f'Initializing target services for initial tab {idx}: {target_url}')
+					await self._initialize_target_services_direct(target.target_id, target_url)
+					await self._notify_tab_created_compatibility(target.target_id, target_url)
+			else:
+				self.logger.debug('Initializing target services for newly-created initial about:blank tab')
+				await self._initialize_target_services_direct(target_id, 'about:blank')
+				await self._notify_tab_created_compatibility(target_id, 'about:blank')
 
 			# Dispatch initial focus event
 			if page_targets_from_manager:
@@ -2214,6 +1429,9 @@ class BrowserSession(BaseModel):
 		Dispatches BrowserReconnectingEvent before each attempt and
 		BrowserReconnectedEvent on success.
 		"""
+		if self._intentional_stop or not self.cdp_url:
+			return
+
 		async with self._reconnect_lock:
 			if self._reconnecting:
 				return  # already in progress from another caller
@@ -2225,6 +1443,9 @@ class BrowserSession(BaseModel):
 
 		try:
 			for attempt in range(1, max_attempts + 1):
+				if self._intentional_stop or not self.cdp_url:
+					return
+
 				self.event_bus.dispatch(
 					BrowserReconnectingEvent(
 						cdp_url=self.cdp_url or '',
@@ -3429,741 +2650,3 @@ class BrowserSession(BaseModel):
 		return self._downloaded_files.copy()
 
 	# endregion - ========== Helper Methods ==========
-
-	# region - ========== CDP-based replacements for browser_context operations ==========
-
-	async def _cdp_get_all_pages(
-		self,
-		include_http: bool = True,
-		include_about: bool = True,
-		include_pages: bool = True,
-		include_iframes: bool = False,
-		include_workers: bool = False,
-		include_chrome: bool = False,
-		include_chrome_extensions: bool = False,
-		include_chrome_error: bool = False,
-	) -> list[TargetInfo]:
-		"""Get all browser pages/tabs using SessionManager (source of truth)."""
-		# Safety check - return empty list if browser not connected yet
-		if not self.session_manager:
-			return []
-
-		# Build TargetInfo dicts from SessionManager owned data (crystal clear ownership)
-		result = []
-		for target_id, target in self.session_manager.get_all_targets().items():
-			# Create TargetInfo dict
-			target_info: TargetInfo = {
-				'targetId': target.target_id,
-				'type': target.target_type,
-				'title': target.title,
-				'url': target.url,
-				'attached': True,
-				'canAccessOpener': False,
-			}
-
-			# Apply filters
-			if self._is_valid_target(
-				target_info,
-				include_http=include_http,
-				include_about=include_about,
-				include_pages=include_pages,
-				include_iframes=include_iframes,
-				include_workers=include_workers,
-				include_chrome=include_chrome,
-				include_chrome_extensions=include_chrome_extensions,
-				include_chrome_error=include_chrome_error,
-			):
-				result.append(target_info)
-
-		return result
-
-	async def _cdp_create_new_page(self, url: str = 'about:blank', background: bool = False, new_window: bool = False) -> str:
-		"""Create a new page/tab using CDP Target.createTarget. Returns target ID."""
-		# Only include newWindow when True, letting Chrome auto-create window as needed
-		params = CreateTargetParameters(url=url, background=background)
-		if new_window:
-			params['newWindow'] = True
-		# Use the root CDP client to create tabs at the browser level
-		if self._cdp_client_root:
-			result = await self._cdp_client_root.send.Target.createTarget(params=params)
-		else:
-			# Fallback to using cdp_client if root is not available
-			result = await self.cdp_client.send.Target.createTarget(params=params)
-		return result['targetId']
-
-	async def _cdp_close_page(self, target_id: TargetID) -> None:
-		"""Close a page/tab using CDP Target.closeTarget."""
-		await self.cdp_client.send.Target.closeTarget(params={'targetId': target_id})
-
-	async def _cdp_get_cookies(self) -> list[Cookie]:
-		"""Get cookies using CDP Network.getCookies."""
-		cdp_session = await self.get_or_create_cdp_session(target_id=None)
-		result = await asyncio.wait_for(
-			cdp_session.cdp_client.send.Storage.getCookies(session_id=cdp_session.session_id), timeout=8.0
-		)
-		return result.get('cookies', [])
-
-	async def _cdp_set_cookies(self, cookies: list[Cookie]) -> None:
-		"""Set cookies using CDP Storage.setCookies."""
-		if not self.agent_focus_target_id or not cookies:
-			return
-
-		cdp_session = await self.get_or_create_cdp_session(target_id=None)
-		# Storage.setCookies expects params dict with 'cookies' key
-		await cdp_session.cdp_client.send.Storage.setCookies(
-			params={'cookies': cookies},  # type: ignore[arg-type]
-			session_id=cdp_session.session_id,
-		)
-
-	async def _cdp_clear_cookies(self) -> None:
-		"""Clear all cookies using CDP Network.clearBrowserCookies."""
-		cdp_session = await self.get_or_create_cdp_session()
-		await cdp_session.cdp_client.send.Storage.clearCookies(session_id=cdp_session.session_id)
-
-	async def _cdp_grant_permissions(self, permissions: list[str], origin: str | None = None) -> None:
-		"""Grant permissions using CDP Browser.grantPermissions."""
-		params = {'permissions': permissions}
-		# if origin:
-		# 	params['origin'] = origin
-		cdp_session = await self.get_or_create_cdp_session()
-		# await cdp_session.cdp_client.send.Browser.grantPermissions(params=params, session_id=cdp_session.session_id)
-		raise NotImplementedError('Not implemented yet')
-
-	async def _cdp_set_geolocation(self, latitude: float, longitude: float, accuracy: float = 100) -> None:
-		"""Set geolocation using CDP Emulation.setGeolocationOverride."""
-		await self.cdp_client.send.Emulation.setGeolocationOverride(
-			params={'latitude': latitude, 'longitude': longitude, 'accuracy': accuracy}
-		)
-
-	async def _cdp_clear_geolocation(self) -> None:
-		"""Clear geolocation override using CDP."""
-		await self.cdp_client.send.Emulation.clearGeolocationOverride()
-
-	async def _cdp_add_init_script(self, script: str) -> str:
-		"""Add script to evaluate on new document using CDP Page.addScriptToEvaluateOnNewDocument."""
-		assert self._cdp_client_root is not None
-		cdp_session = await self.get_or_create_cdp_session()
-
-		result = await cdp_session.cdp_client.send.Page.addScriptToEvaluateOnNewDocument(
-			params={'source': script, 'runImmediately': True}, session_id=cdp_session.session_id
-		)
-		return result['identifier']
-
-	async def _cdp_remove_init_script(self, identifier: str) -> None:
-		"""Remove script added with addScriptToEvaluateOnNewDocument."""
-		cdp_session = await self.get_or_create_cdp_session(target_id=None)
-		await cdp_session.cdp_client.send.Page.removeScriptToEvaluateOnNewDocument(
-			params={'identifier': identifier}, session_id=cdp_session.session_id
-		)
-
-	async def _cdp_set_viewport(
-		self, width: int, height: int, device_scale_factor: float = 1.0, mobile: bool = False, target_id: str | None = None
-	) -> None:
-		"""Set viewport using CDP Emulation.setDeviceMetricsOverride.
-
-		Args:
-			width: Viewport width
-			height: Viewport height
-			device_scale_factor: Device scale factor (default 1.0)
-			mobile: Whether to emulate mobile device (default False)
-			target_id: Optional target ID to set viewport for. If not provided, uses agent_focus.
-		"""
-		if target_id:
-			# Set viewport for specific target
-			cdp_session = await self.get_or_create_cdp_session(target_id, focus=False)
-		elif self.agent_focus_target_id:
-			# Use current focus - use safe API with focus=False to avoid changing focus
-			try:
-				cdp_session = await self.get_or_create_cdp_session(self.agent_focus_target_id, focus=False)
-			except ValueError:
-				self.logger.warning('Cannot set viewport: focused target has no sessions')
-				return
-		else:
-			self.logger.warning('Cannot set viewport: no target_id provided and agent_focus not initialized')
-			return
-
-		await cdp_session.cdp_client.send.Emulation.setDeviceMetricsOverride(
-			params={'width': width, 'height': height, 'deviceScaleFactor': device_scale_factor, 'mobile': mobile},
-			session_id=cdp_session.session_id,
-		)
-
-	async def _cdp_get_origins(self) -> list[dict[str, Any]]:
-		"""Get origins with localStorage and sessionStorage using CDP."""
-		origins = []
-		cdp_session = await self.get_or_create_cdp_session(target_id=None)
-
-		try:
-			# Enable DOMStorage domain to track storage
-			await cdp_session.cdp_client.send.DOMStorage.enable(session_id=cdp_session.session_id)
-
-			try:
-				# Get all frames to find unique origins
-				frames_result = await cdp_session.cdp_client.send.Page.getFrameTree(session_id=cdp_session.session_id)
-
-				# Extract unique origins from frames
-				unique_origins = set()
-
-				def _extract_origins(frame_tree):
-					"""Recursively extract origins from frame tree."""
-					frame = frame_tree.get('frame', {})
-					origin = frame.get('securityOrigin')
-					if origin and origin != 'null':
-						unique_origins.add(origin)
-
-					# Process child frames
-					for child in frame_tree.get('childFrames', []):
-						_extract_origins(child)
-
-				async def _get_storage_items(origin: str, is_local_storage: bool) -> list[dict[str, str]] | None:
-					"""Helper to get storage items for an origin."""
-					storage_type = 'localStorage' if is_local_storage else 'sessionStorage'
-					try:
-						result = await cdp_session.cdp_client.send.DOMStorage.getDOMStorageItems(
-							params={'storageId': {'securityOrigin': origin, 'isLocalStorage': is_local_storage}},
-							session_id=cdp_session.session_id,
-						)
-
-						items = []
-						for item in result.get('entries', []):
-							if len(item) == 2:  # Each item is [key, value]
-								items.append({'name': item[0], 'value': item[1]})
-
-						return items if items else None
-					except Exception as e:
-						self.logger.debug(f'Failed to get {storage_type} for {origin}: {e}')
-						return None
-
-				_extract_origins(frames_result.get('frameTree', {}))
-
-				# For each unique origin, get localStorage and sessionStorage
-				for origin in unique_origins:
-					origin_data = {'origin': origin}
-
-					# Get localStorage
-					local_storage = await _get_storage_items(origin, is_local_storage=True)
-					if local_storage:
-						origin_data['localStorage'] = local_storage
-
-					# Get sessionStorage
-					session_storage = await _get_storage_items(origin, is_local_storage=False)
-					if session_storage:
-						origin_data['sessionStorage'] = session_storage
-
-					# Only add origin if it has storage data
-					if 'localStorage' in origin_data or 'sessionStorage' in origin_data:
-						origins.append(origin_data)
-
-			finally:
-				# Always disable DOMStorage tracking when done
-				await cdp_session.cdp_client.send.DOMStorage.disable(session_id=cdp_session.session_id)
-
-		except Exception as e:
-			self.logger.warning(f'Failed to get origins: {e}')
-
-		return origins
-
-	async def _cdp_get_storage_state(self) -> dict:
-		"""Get storage state (cookies, localStorage, sessionStorage) using CDP."""
-		# Use the _cdp_get_cookies helper which handles session attachment
-		cookies = await self._cdp_get_cookies()
-
-		# Get origins with localStorage/sessionStorage
-		origins = await self._cdp_get_origins()
-
-		return {
-			'cookies': cookies,
-			'origins': origins,
-		}
-
-	async def _cdp_navigate(self, url: str, target_id: TargetID | None = None) -> None:
-		"""Navigate to URL using CDP Page.navigate."""
-		# Use provided target_id or fall back to agent_focus_target_id
-
-		assert self._cdp_client_root is not None, 'CDP client not initialized - browser may not be connected yet'
-		assert self.agent_focus_target_id is not None, 'Agent focus not initialized - browser may not be connected yet'
-
-		target_id_to_use = target_id or self.agent_focus_target_id
-		cdp_session = await self.get_or_create_cdp_session(target_id_to_use, focus=True)
-
-		# Use helper to navigate on the target
-		await cdp_session.cdp_client.send.Page.navigate(params={'url': url}, session_id=cdp_session.session_id)
-
-	@staticmethod
-	def _is_valid_target(
-		target_info: TargetInfo,
-		include_http: bool = True,
-		include_chrome: bool = False,
-		include_chrome_extensions: bool = False,
-		include_chrome_error: bool = False,
-		include_about: bool = True,
-		include_iframes: bool = True,
-		include_pages: bool = True,
-		include_workers: bool = False,
-	) -> bool:
-		"""Check if a target should be processed.
-
-		Args:
-			target_info: Target info dict from CDP
-
-		Returns:
-			True if target should be processed, False if it should be skipped
-		"""
-		target_type = target_info.get('type', '')
-		url = target_info.get('url', '')
-
-		url_allowed, type_allowed = False, False
-
-		# Always allow new tab pages (chrome://new-tab-page/, chrome://newtab/, about:blank)
-		# so they can be redirected to about:blank in connect()
-		from browser_use.utils import is_new_tab_page
-
-		if is_new_tab_page(url):
-			url_allowed = True
-
-		if url.startswith('chrome-error://') and include_chrome_error:
-			url_allowed = True
-
-		if url.startswith('chrome://') and include_chrome:
-			url_allowed = True
-
-		if url.startswith('chrome-extension://') and include_chrome_extensions:
-			url_allowed = True
-
-		# dont allow about:srcdoc! there are also other rare about: pages that we want to avoid
-		if url == 'about:blank' and include_about:
-			url_allowed = True
-
-		if (url.startswith('http://') or url.startswith('https://')) and include_http:
-			url_allowed = True
-
-		if target_type in ('service_worker', 'shared_worker', 'worker') and include_workers:
-			type_allowed = True
-
-		if target_type in ('page', 'tab') and include_pages:
-			type_allowed = True
-
-		if target_type in ('iframe', 'webview') and include_iframes:
-			type_allowed = True
-			# Chrome often reports empty URLs for cross-origin iframe targets (OOPIFs)
-			# initially via attachedToTarget, but they are still valid and accessible via CDP.
-			# Allow them through so get_all_frames() can resolve their frame trees.
-			if not url:
-				url_allowed = True
-
-		return url_allowed and type_allowed
-
-	async def get_all_frames(self) -> tuple[dict[str, dict], dict[str, str]]:
-		"""Get a complete frame hierarchy from all browser targets.
-
-		Returns:
-			Tuple of (all_frames, target_sessions) where:
-			- all_frames: dict mapping frame_id -> frame info dict with all metadata
-			- target_sessions: dict mapping target_id -> session_id for active sessions
-		"""
-		all_frames = {}  # frame_id -> FrameInfo dict
-		target_sessions = {}  # target_id -> session_id (keep sessions alive during collection)
-
-		# Check if cross-origin iframe support is enabled
-		include_cross_origin = self.browser_profile.cross_origin_iframes
-
-		# Get all targets - only include iframes if cross-origin support is enabled
-		targets = await self._cdp_get_all_pages(
-			include_http=True,
-			include_about=True,
-			include_pages=True,
-			include_iframes=include_cross_origin,  # Only include iframe targets if flag is set
-			include_workers=False,
-			include_chrome=False,
-			include_chrome_extensions=False,
-			include_chrome_error=include_cross_origin,  # Only include error pages if cross-origin is enabled
-		)
-		all_targets = targets
-
-		# First pass: collect frame trees from ALL targets
-		for target in all_targets:
-			target_id = target['targetId']
-
-			# Skip iframe targets if cross-origin support is disabled
-			if not include_cross_origin and target.get('type') == 'iframe':
-				continue
-
-			# When cross-origin support is disabled, only process the current target
-			if not include_cross_origin:
-				# Only process the current focus target
-				if self.agent_focus_target_id and target_id != self.agent_focus_target_id:
-					continue
-				# Use the existing agent_focus target's session - use safe API with focus=False
-				try:
-					cdp_session = await self.get_or_create_cdp_session(self.agent_focus_target_id, focus=False)
-				except ValueError:
-					continue  # Skip if no session available
-			else:
-				# Get cached session for this target (don't change focus - iterating frames)
-				try:
-					cdp_session = await self.get_or_create_cdp_session(target_id, focus=False)
-				except ValueError:
-					continue  # Target may have detached between discovery and session creation
-
-			if cdp_session:
-				target_sessions[target_id] = cdp_session.session_id
-
-				try:
-					# Try to get frame tree (not all target types support this)
-					frame_tree_result = await cdp_session.cdp_client.send.Page.getFrameTree(session_id=cdp_session.session_id)
-
-					# Process the frame tree recursively
-					def process_frame_tree(node, parent_frame_id=None):
-						"""Recursively process frame tree and add to all_frames."""
-						frame = node.get('frame', {})
-						current_frame_id = frame.get('id')
-
-						if current_frame_id:
-							# For iframe targets, check if the frame has a parentId field
-							# This indicates it's an OOPIF with a parent in another target
-							actual_parent_id = frame.get('parentId') or parent_frame_id
-
-							# Create frame info with all CDP response data plus our additions
-							frame_info = {
-								**frame,  # Include all original frame data: id, url, parentId, etc.
-								'frameTargetId': target_id,  # Target that can access this frame
-								'parentFrameId': actual_parent_id,  # Use parentId from frame if available
-								'childFrameIds': [],  # Will be populated below
-								'isCrossOrigin': False,  # Will be determined based on context
-								'isValidTarget': self._is_valid_target(
-									target,
-									include_http=True,
-									include_about=True,
-									include_pages=True,
-									include_iframes=True,
-									include_workers=False,
-									include_chrome=False,  # chrome://newtab, chrome://settings, etc. are not valid frames we can control (for sanity reasons)
-									include_chrome_extensions=False,  # chrome-extension://
-									include_chrome_error=False,  # chrome-error://  (e.g. when iframes fail to load or are blocked by uBlock Origin)
-								),
-							}
-
-							# Check if frame is cross-origin based on crossOriginIsolatedContextType
-							cross_origin_type = frame.get('crossOriginIsolatedContextType')
-							if cross_origin_type and cross_origin_type != 'NotIsolated':
-								frame_info['isCrossOrigin'] = True
-
-							# For iframe targets, the frame itself is likely cross-origin
-							if target.get('type') == 'iframe':
-								frame_info['isCrossOrigin'] = True
-
-							# Skip cross-origin frames if support is disabled
-							if not include_cross_origin and frame_info.get('isCrossOrigin'):
-								return  # Skip this frame and its children
-
-							# Add child frame IDs (note: OOPIFs won't appear here)
-							child_frames = node.get('childFrames', [])
-							for child in child_frames:
-								child_frame = child.get('frame', {})
-								child_frame_id = child_frame.get('id')
-								if child_frame_id:
-									frame_info['childFrameIds'].append(child_frame_id)
-
-							# Store or merge frame info
-							if current_frame_id in all_frames:
-								# Frame already seen from another target, merge info
-								existing = all_frames[current_frame_id]
-								# If this is an iframe target, it has direct access to the frame
-								if target.get('type') == 'iframe':
-									existing['frameTargetId'] = target_id
-									existing['isCrossOrigin'] = True
-							else:
-								all_frames[current_frame_id] = frame_info
-
-							# Process child frames recursively (only if we're not skipping this frame)
-							if include_cross_origin or not frame_info.get('isCrossOrigin'):
-								for child in child_frames:
-									process_frame_tree(child, current_frame_id)
-
-					# Process the entire frame tree
-					process_frame_tree(frame_tree_result.get('frameTree', {}))
-
-				except Exception as e:
-					# Target doesn't support Page domain or has no frames
-					self.logger.debug(f'Failed to get frame tree for target {target_id}: {e}')
-
-		# Second pass: populate backend node IDs and parent target IDs
-		# Only do this if cross-origin support is enabled
-		if include_cross_origin:
-			await self._populate_frame_metadata(all_frames, target_sessions)
-
-		return all_frames, target_sessions
-
-	async def _populate_frame_metadata(self, all_frames: dict[str, dict], target_sessions: dict[str, str]) -> None:
-		"""Populate additional frame metadata like backend node IDs and parent target IDs.
-
-		Args:
-			all_frames: Frame hierarchy dict to populate
-			target_sessions: Active target sessions
-		"""
-		for frame_id_iter, frame_info in all_frames.items():
-			parent_frame_id = frame_info.get('parentFrameId')
-
-			if parent_frame_id and parent_frame_id in all_frames:
-				parent_frame_info = all_frames[parent_frame_id]
-				parent_target_id = parent_frame_info.get('frameTargetId')
-
-				# Store parent target ID
-				frame_info['parentTargetId'] = parent_target_id
-
-				# Try to get backend node ID from parent context
-				if parent_target_id in target_sessions:
-					assert parent_target_id is not None
-					parent_session_id = target_sessions[parent_target_id]
-					try:
-						# Enable DOM domain
-						await self.cdp_client.send.DOM.enable(session_id=parent_session_id)
-
-						# Get frame owner info to find backend node ID
-						frame_owner = await self.cdp_client.send.DOM.getFrameOwner(
-							params={'frameId': frame_id_iter}, session_id=parent_session_id
-						)
-
-						if frame_owner:
-							frame_info['backendNodeId'] = frame_owner.get('backendNodeId')
-							frame_info['nodeId'] = frame_owner.get('nodeId')
-
-					except Exception:
-						# Frame owner not available (likely cross-origin)
-						pass
-
-	async def find_frame_target(self, frame_id: str, all_frames: dict[str, dict] | None = None) -> dict | None:
-		"""Find the frame info for a specific frame ID.
-
-		Args:
-			frame_id: The frame ID to search for
-			all_frames: Optional pre-built frame hierarchy. If None, will call get_all_frames()
-
-		Returns:
-			Frame info dict if found, None otherwise
-		"""
-		if all_frames is None:
-			all_frames, _ = await self.get_all_frames()
-
-		return all_frames.get(frame_id)
-
-	async def cdp_client_for_target(self, target_id: TargetID) -> CDPSession:
-		return await self.get_or_create_cdp_session(target_id, focus=False)
-
-	async def cdp_client_for_frame(self, frame_id: str) -> CDPSession:
-		"""Get a CDP client attached to the target containing the specified frame.
-
-		Builds a unified frame hierarchy from all targets to find the correct target
-		for any frame, including OOPIFs (Out-of-Process iframes).
-
-		Args:
-			frame_id: The frame ID to search for
-
-		Returns:
-			Tuple of (cdp_cdp_session, target_id) for the target containing the frame
-
-		Raises:
-			ValueError: If the frame is not found in any target
-		"""
-		# If cross-origin iframes are disabled, just use the main session
-		if not self.browser_profile.cross_origin_iframes:
-			return await self.get_or_create_cdp_session()
-
-		# Get complete frame hierarchy
-		all_frames, target_sessions = await self.get_all_frames()
-
-		# Find the requested frame
-		frame_info = await self.find_frame_target(frame_id, all_frames)
-
-		if frame_info:
-			target_id = frame_info.get('frameTargetId')
-
-			if target_id in target_sessions:
-				assert target_id is not None
-				# Use existing session
-				session_id = target_sessions[target_id]
-				# Return the client with session attached (don't change focus)
-				return await self.get_or_create_cdp_session(target_id, focus=False)
-
-		# Frame not found
-		raise ValueError(f"Frame with ID '{frame_id}' not found in any target")
-
-	async def cdp_client_for_node(self, node: EnhancedDOMTreeNode) -> CDPSession:
-		"""Get CDP client for a specific DOM node based on its frame.
-
-		IMPORTANT: backend_node_id is only valid in the session where the DOM was captured.
-		We trust the node's session_id/frame_id/target_id instead of searching all sessions.
-		"""
-
-		# Strategy 1: If node has session_id, try to use that exact session (most specific)
-		if node.session_id and self.session_manager:
-			try:
-				# Find the CDP session by session_id from SessionManager
-				cdp_session = self.session_manager.get_session(node.session_id)
-				if cdp_session:
-					# Get target to log URL
-					target = self.session_manager.get_target(cdp_session.target_id)
-					self.logger.debug(f'✅ Using session from node.session_id for node {node.backend_node_id}: {target.url}')
-					return cdp_session
-			except Exception as e:
-				self.logger.debug(f'Failed to get session by session_id {node.session_id}: {e}')
-
-		# Strategy 2: If node has frame_id, use that frame's session
-		if node.frame_id:
-			try:
-				cdp_session = await self.cdp_client_for_frame(node.frame_id)
-				target = self.session_manager.get_target(cdp_session.target_id)
-				self.logger.debug(f'✅ Using session from node.frame_id for node {node.backend_node_id}: {target.url}')
-				return cdp_session
-			except Exception as e:
-				self.logger.debug(f'Failed to get session for frame {node.frame_id}: {e}')
-
-		# Strategy 3: If node has target_id, use that target's session
-		if node.target_id:
-			try:
-				cdp_session = await self.get_or_create_cdp_session(target_id=node.target_id, focus=False)
-				target = self.session_manager.get_target(cdp_session.target_id)
-				self.logger.debug(f'✅ Using session from node.target_id for node {node.backend_node_id}: {target.url}')
-				return cdp_session
-			except Exception as e:
-				self.logger.debug(f'Failed to get session for target {node.target_id}: {e}')
-
-		# Strategy 4: Fallback to agent_focus_target_id (the page where agent is currently working)
-		if self.agent_focus_target_id:
-			target = self.session_manager.get_target(self.agent_focus_target_id)
-			try:
-				# Use safe API with focus=False to avoid changing focus
-				cdp_session = await self.get_or_create_cdp_session(self.agent_focus_target_id, focus=False)
-				if target:
-					self.logger.warning(
-						f'⚠️ Node {node.backend_node_id} has no session/frame/target info. Using agent_focus session: {target.url}'
-					)
-				return cdp_session
-			except ValueError:
-				pass  # Fall through to last resort
-
-		# Last resort: use main session
-		self.logger.error(f'❌ No session info for node {node.backend_node_id} and no agent_focus available. Using main session.')
-		return await self.get_or_create_cdp_session()
-
-	@observe_debug(ignore_input=True, ignore_output=True, name='take_screenshot')
-	async def take_screenshot(
-		self,
-		path: str | None = None,
-		full_page: bool = False,
-		format: str = 'png',
-		quality: int | None = None,
-		clip: dict | None = None,
-	) -> bytes:
-		"""Take a screenshot using CDP.
-
-		Args:
-			path: Optional file path to save screenshot
-			full_page: Capture entire scrollable page beyond viewport
-			format: Image format ('png', 'jpeg', 'webp')
-			quality: Quality 0-100 for JPEG format
-			clip: Region to capture {'x': int, 'y': int, 'width': int, 'height': int}
-
-		Returns:
-			Screenshot data as bytes
-		"""
-		import base64
-
-		from cdp_use.cdp.page import CaptureScreenshotParameters
-
-		cdp_session = await self.get_or_create_cdp_session()
-
-		# Build parameters dict explicitly to satisfy TypedDict expectations
-		params: CaptureScreenshotParameters = {
-			'format': format,
-			'captureBeyondViewport': full_page,
-		}
-
-		if quality is not None and format == 'jpeg':
-			params['quality'] = quality
-
-		if clip:
-			params['clip'] = {
-				'x': clip['x'],
-				'y': clip['y'],
-				'width': clip['width'],
-				'height': clip['height'],
-				'scale': 1,
-			}
-
-		params = CaptureScreenshotParameters(**params)
-
-		result = await cdp_session.cdp_client.send.Page.captureScreenshot(params=params, session_id=cdp_session.session_id)
-
-		if not result or 'data' not in result:
-			raise Exception('Screenshot failed - no data returned')
-
-		screenshot_data = base64.b64decode(result['data'])
-
-		if path:
-			Path(path).write_bytes(screenshot_data)
-
-		return screenshot_data
-
-	async def screenshot_element(
-		self,
-		selector: str,
-		path: str | None = None,
-		format: str = 'png',
-		quality: int | None = None,
-	) -> bytes:
-		"""Take a screenshot of a specific element.
-
-		Args:
-			selector: CSS selector for the element
-			path: Optional file path to save screenshot
-			format: Image format ('png', 'jpeg', 'webp')
-			quality: Quality 0-100 for JPEG format
-
-		Returns:
-			Screenshot data as bytes
-		"""
-
-		bounds = await self._get_element_bounds(selector)
-		if not bounds:
-			raise ValueError(f"Element '{selector}' not found or has no bounds")
-
-		return await self.take_screenshot(
-			path=path,
-			format=format,
-			quality=quality,
-			clip=bounds,
-		)
-
-	async def _get_element_bounds(self, selector: str) -> dict | None:
-		"""Get element bounding box using CDP."""
-
-		cdp_session = await self.get_or_create_cdp_session()
-
-		# Get document
-		doc = await cdp_session.cdp_client.send.DOM.getDocument(params={'depth': 1}, session_id=cdp_session.session_id)
-
-		# Query selector
-		node_result = await cdp_session.cdp_client.send.DOM.querySelector(
-			params={'nodeId': doc['root']['nodeId'], 'selector': selector}, session_id=cdp_session.session_id
-		)
-
-		node_id = node_result.get('nodeId')
-		if not node_id:
-			return None
-
-		# Get bounding box
-		box_result = await cdp_session.cdp_client.send.DOM.getBoxModel(
-			params={'nodeId': node_id}, session_id=cdp_session.session_id
-		)
-
-		box_model = box_result.get('model')
-		if not box_model:
-			return None
-
-		content = box_model['content']
-		return {
-			'x': min(content[0], content[2], content[4], content[6]),
-			'y': min(content[1], content[3], content[5], content[7]),
-			'width': max(content[0], content[2], content[4], content[6]) - min(content[0], content[2], content[4], content[6]),
-			'height': max(content[1], content[3], content[5], content[7]) - min(content[1], content[3], content[5], content[7]),
-		}

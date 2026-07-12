@@ -4,8 +4,9 @@ import json
 import logging
 import random
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeVar, overload
+from typing import Any, Literal, TypeVar, cast, overload
 
 from google import genai
 from google.auth.credentials import Credentials
@@ -16,7 +17,7 @@ from pydantic import BaseModel
 from browser_use.llm.base import BaseChatModel, exponential_backoff_retry
 from browser_use.llm.exceptions import ModelProviderError
 from browser_use.llm.google.serializer import GoogleMessageSerializer
-from browser_use.llm.messages import BaseMessage
+from browser_use.llm.messages import BaseMessage, Function, ToolCall
 from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
@@ -87,6 +88,8 @@ class ChatGoogle(BaseChatModel):
 
 	# Model configuration
 	model: VerifiedGeminiModels | str
+	supports_native_tool_calling: bool = True
+	supports_parallel_tool_calls: bool = True
 	temperature: float | None = None
 	top_p: float | None = None
 	seed: int | None = None
@@ -630,6 +633,9 @@ class ChatGoogle(BaseChatModel):
 		if self.max_output_tokens is not None:
 			config['max_output_tokens'] = self.max_output_tokens
 
+		if output_format is None:
+			config.update(cast(types.GenerateContentConfigDict, self._get_native_tool_params(kwargs)))
+
 		async def _make_api_call():
 			start_time = time.time()
 			self.logger.debug(f'🚀 Starting API call to {self.model}')
@@ -649,8 +655,9 @@ class ChatGoogle(BaseChatModel):
 					self.logger.debug(f'✅ Got text response in {elapsed:.2f}s')
 
 					# Handle case where response.text might be None
-					text = response.text or ''
-					if not text:
+					text = self._get_text_response(response)
+					tool_calls = self._get_tool_calls(response)
+					if not text and not tool_calls:
 						self.logger.warning('⚠️ Empty text response received')
 
 					usage = self._get_usage(response)
@@ -659,6 +666,7 @@ class ChatGoogle(BaseChatModel):
 						completion=text,
 						usage=usage,
 						stop_reason=self._get_stop_reason(response),
+						tool_calls=tool_calls,
 					)
 
 				else:

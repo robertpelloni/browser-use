@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from browser_use.llm.anthropic.serializer import AnthropicMessageSerializer
 from browser_use.llm.base import BaseChatModel, exponential_backoff_retry
 from browser_use.llm.exceptions import ModelProviderError, ModelRateLimitError
-from browser_use.llm.messages import BaseMessage
+from browser_use.llm.messages import BaseMessage, Function, ToolCall
 from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
@@ -51,6 +51,8 @@ class ChatAnthropic(BaseChatModel):
 
 	# Model configuration
 	model: str | ModelParam
+	supports_native_tool_calling: bool = True
+	supports_parallel_tool_calls: bool = True
 	max_tokens: int = 8192
 	temperature: float | None = None
 	top_p: float | None = None
@@ -513,6 +515,7 @@ class ChatAnthropic(BaseChatModel):
 					model=self.model,
 					messages=anthropic_messages,
 					system=system_prompt or omit,
+					**self._get_native_tool_params(kwargs),
 					**self._get_client_params_for_invoke(),
 				)
 

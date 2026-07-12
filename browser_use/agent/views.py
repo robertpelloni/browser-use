@@ -6,10 +6,11 @@ import logging
 import re
 import traceback
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Generic, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, create_model, model_validator
 from typing_extensions import TypeVar
 from uuid_extensions import uuid7str
 
@@ -25,6 +26,7 @@ from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, DOMInteractedEleme
 # from browser_use.dom.views import SelectorMap
 from browser_use.filesystem.file_system import FileSystemState
 from browser_use.llm.base import BaseChatModel
+from browser_use.llm.messages import ToolCall
 from browser_use.tokens.views import UsageSummary
 from browser_use.tools.registry.views import ActionModel
 from browser_use.utils import collect_sensitive_data_values, redact_sensitive_string
@@ -82,6 +84,8 @@ class AgentSettings(BaseModel):
 	page_extraction_llm: BaseChatModel | None = None
 	calculate_cost: bool = False
 	include_tool_call_examples: bool = False
+	use_native_tool_calls: bool = False
+	legacy_action_output: bool = False
 	llm_timeout: int = 60  # Timeout in seconds for LLM calls (auto-detected: 30s for gemini, 90s for o3, 60s default)
 	step_timeout: int = 180  # Timeout in seconds for each step
 	final_response_after_failure: bool = True  # If True, attempt one final recovery call after max_failures
@@ -90,6 +94,89 @@ class AgentSettings(BaseModel):
 	loop_detection_window: int = 20  # Rolling window size for action similarity tracking
 	loop_detection_enabled: bool = True  # Whether to enable loop detection nudges
 	max_clickable_elements_length: int = 40000  # Max characters for clickable elements in prompt
+
+
+class AgentConfig(BaseModel):
+	"""Grouped public configuration for constructing an Agent.
+
+	Use with ``Agent.from_config(task, llm=..., config=AgentConfig(...))`` to keep
+	the public setup path compact while preserving the legacy ``Agent(...)``
+	keyword arguments.
+	"""
+
+	model_config = ConfigDict(arbitrary_types_allowed=True)
+
+	# Browser, tools, skills, and callbacks.
+	browser_profile: Any | None = None
+	browser_session: Any | None = None
+	browser: Any | None = None
+	tools: Any | None = None
+	controller: Any | None = None
+	skill_ids: list[str | Literal['*']] | None = None
+	skills: list[str | Literal['*']] | None = None
+	skill_service: Any | None = None
+	register_new_step_callback: Any | None = None
+	register_done_callback: Any | None = None
+	register_external_agent_status_raise_error_callback: Any | None = None
+	register_should_stop_callback: Any | None = None
+
+	# Task inputs, outputs, and workspace.
+	sensitive_data: dict[str, str | dict[str, str]] | None = None
+	initial_actions: list[dict[str, dict[str, Any]]] | None = None
+	output_model_schema: type[BaseModel] | None = None
+	extraction_schema: dict[str, Any] | None = None
+	available_file_paths: list[str] | None = None
+	file_system_path: str | None = None
+	display_files_in_done_text: bool = True
+
+	# Model/runtime behavior.
+	page_extraction_llm: BaseChatModel | None = None
+	fallback_llm: BaseChatModel | None = None
+	judge_llm: BaseChatModel | None = None
+	use_vision: bool | Literal['auto'] = True
+	vision_detail_level: Literal['auto', 'low', 'high'] = 'auto'
+	use_thinking: bool = True
+	flash_mode: bool = False
+	demo_mode: bool | None = None
+	use_judge: bool = True
+	ground_truth: str | None = None
+	calculate_cost: bool = False
+	pricing_url: str | None = None
+	include_tool_call_examples: bool = False
+	use_native_tool_calls: bool | None = None
+	legacy_action_output: bool = False
+	llm_timeout: int | None = None
+	step_timeout: int = 180
+	final_response_after_failure: bool = True
+	llm_screenshot_size: tuple[int, int] | None = None
+
+	# Prompt, history, and planning.
+	save_conversation_path: str | Path | None = None
+	save_conversation_path_encoding: str | None = 'utf-8'
+	max_failures: int = 5
+	override_system_message: str | None = None
+	extend_system_message: str | None = None
+	generate_gif: bool | str = False
+	include_attributes: list[str] | None = None
+	max_actions_per_step: int = 5
+	max_history_items: int | None = None
+	directly_open_url: bool = True
+	include_recent_events: bool = False
+	sample_images: list[Any] | None = None
+	enable_planning: bool = True
+	planning_replan_on_stall: int = 3
+	planning_exploration_limit: int = 5
+	loop_detection_window: int = 20
+	loop_detection_enabled: bool = True
+	message_compaction: MessageCompactionSettings | bool | None = True
+	max_clickable_elements_length: int = 40000
+	enable_signal_handler: bool = True
+	source: str | None = None
+	task_id: str | None = None
+
+	def to_agent_kwargs(self) -> dict[str, Any]:
+		"""Return only fields explicitly set by the caller as Agent kwargs."""
+		return {name: getattr(self, name) for name in self.model_fields_set}
 
 
 class PageFingerprint(BaseModel):
@@ -389,6 +476,8 @@ class AgentBrain(BaseModel):
 
 class AgentOutput(BaseModel):
 	model_config = ConfigDict(arbitrary_types_allowed=True, extra='forbid')
+	_native_tool_calls: list[ToolCall] = PrivateAttr(default_factory=list)
+	_native_tool_results: list[Any] = PrivateAttr(default_factory=list)
 
 	thinking: str | None = None
 	evaluation_previous_goal: str | None = None
@@ -422,7 +511,26 @@ class AgentOutput(BaseModel):
 			next_goal=self.next_goal if self.next_goal else '',
 		)
 
+	@property
+	def native_tool_calls(self) -> list[ToolCall]:
+		"""Provider-native tool calls that produced this output, if any."""
+		return self._native_tool_calls
+
+	def set_native_tool_calls(self, tool_calls: list[ToolCall]) -> None:
+		"""Store provider-native tool calls outside the legacy serialized output schema."""
+		self._native_tool_calls = tool_calls
+
+	@property
+	def native_tool_results(self) -> list[Any]:
+		"""Provider-native tool results produced while executing this output, if any."""
+		return self._native_tool_results
+
+	def set_native_tool_results(self, tool_results: list[Any]) -> None:
+		"""Store provider-native tool results outside the legacy serialized output schema."""
+		self._native_tool_results = tool_results
+
 	@staticmethod
+	@lru_cache(maxsize=256)
 	def type_with_custom_actions(custom_actions: type[ActionModel]) -> type[AgentOutput]:
 		"""Extend actions with custom actions"""
 
@@ -438,6 +546,7 @@ class AgentOutput(BaseModel):
 		return model_
 
 	@staticmethod
+	@lru_cache(maxsize=256)
 	def type_with_custom_actions_no_thinking(custom_actions: type[ActionModel]) -> type[AgentOutput]:
 		"""Extend actions with custom actions and exclude thinking field"""
 
@@ -462,6 +571,7 @@ class AgentOutput(BaseModel):
 		return model
 
 	@staticmethod
+	@lru_cache(maxsize=256)
 	def type_with_custom_actions_flash_mode(custom_actions: type[ActionModel]) -> type[AgentOutput]:
 		"""Extend actions with custom actions for flash mode - memory and action fields only"""
 

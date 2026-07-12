@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar, overload
@@ -9,16 +10,47 @@ from openai.types.chat.chat_completion import ChatCompletion
 from openai.types.shared.chat_model import ChatModel
 from openai.types.shared_params.reasoning_effort import ReasoningEffort
 from openai.types.shared_params.response_format_json_schema import JSONSchema, ResponseFormatJSONSchema
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from browser_use.llm.base import BaseChatModel
 from browser_use.llm.exceptions import ModelProviderError, ModelRateLimitError
-from browser_use.llm.messages import BaseMessage
+from browser_use.llm.messages import BaseMessage, Function, ToolCall
 from browser_use.llm.openai.serializer import OpenAIMessageSerializer
 from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
 T = TypeVar('T', bound=BaseModel)
+
+
+def _parse_structured_completion(output_format: type[T], content: str) -> T:
+	"""Parse structured JSON, tolerating model-added text around the JSON object."""
+
+	first_error: ValidationError | None = None
+	try:
+		return output_format.model_validate_json(content)
+	except ValidationError as error:
+		first_error = error
+		if not any(error.get('type') == 'json_invalid' for error in first_error.errors()):
+			raise
+
+	decoder = json.JSONDecoder()
+	text = content.strip()
+	for index, char in enumerate(text):
+		if char not in '{[':
+			continue
+
+		try:
+			decoded, _end = decoder.raw_decode(text, index)
+		except json.JSONDecodeError:
+			continue
+
+		try:
+			return output_format.model_validate(decoded)
+		except ValidationError:
+			continue
+
+	assert first_error is not None
+	raise first_error
 
 
 @dataclass
@@ -32,6 +64,9 @@ class ChatOpenAI(BaseChatModel):
 
 	# Model configuration
 	model: ChatModel | str
+	supports_native_tool_calling: bool = True
+	supports_structured_output: bool = True
+	supports_parallel_tool_calls: bool = True
 
 	# Model params
 	temperature: float | None = 0.2
@@ -160,6 +195,27 @@ class ChatOpenAI(BaseChatModel):
 
 		return usage
 
+	def _get_tool_calls(self, response: ChatCompletion) -> list[ToolCall]:
+		choice = response.choices[0] if response.choices else None
+		if choice is None or not choice.message.tool_calls:
+			return []
+
+		tool_calls: list[ToolCall] = []
+		for tool_call in choice.message.tool_calls:
+			if tool_call.type != 'function':
+				continue
+			tool_calls.append(
+				ToolCall(
+					id=tool_call.id,
+					function=Function(
+						name=tool_call.function.name,
+						arguments=tool_call.function.arguments or '{}',
+					),
+					type='function',
+				)
+			)
+		return tool_calls
+
 	@overload
 	async def ainvoke(
 		self, messages: list[BaseMessage], output_format: None = None, **kwargs: Any
@@ -186,6 +242,11 @@ class ChatOpenAI(BaseChatModel):
 
 		try:
 			model_params: dict[str, Any] = {}
+			native_tool_params: dict[str, Any] = {}
+
+			for native_tool_param in ('tools', 'tool_choice', 'parallel_tool_calls'):
+				if native_tool_param in kwargs and kwargs[native_tool_param] is not None:
+					native_tool_params[native_tool_param] = kwargs[native_tool_param]
 
 			if self.temperature is not None:
 				model_params['temperature'] = self.temperature
@@ -209,6 +270,8 @@ class ChatOpenAI(BaseChatModel):
 				model_params['reasoning_effort'] = self.reasoning_effort
 				model_params.pop('temperature', None)
 				model_params.pop('frequency_penalty', None)
+
+			model_params.update(native_tool_params)
 
 			if output_format is None:
 				# Return string response
@@ -238,6 +301,7 @@ class ChatOpenAI(BaseChatModel):
 					completion=choice.message.content or '',
 					usage=usage,
 					stop_reason=choice.finish_reason,
+					tool_calls=self._get_tool_calls(response),
 				)
 
 			else:
@@ -300,7 +364,7 @@ class ChatOpenAI(BaseChatModel):
 
 				usage = self._get_usage(response)
 
-				parsed = output_format.model_validate_json(choice.message.content)
+				parsed = _parse_structured_completion(output_format, choice.message.content)
 
 				return ChatInvokeCompletion(
 					completion=parsed,

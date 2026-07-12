@@ -111,12 +111,23 @@ def _hide_internal_fields_from_schema(schema: dict) -> None:
 	props.pop('files_to_display', None)
 
 
-class StructuredOutputAction(BaseModel, Generic[T]):
+class StructuredDoneInput(BaseModel, Generic[T]):
+	"""Native structured completion payload.
+
+	This is the model-facing shape for provider-native `browser.done` calls. The
+	legacy action-list protocol keeps using `StructuredOutputAction` below for
+	backwards compatibility.
+	"""
+
 	model_config = ConfigDict(json_schema_extra=_hide_internal_fields_from_schema)
 
 	success: bool = Field(default=True, description='True if user_request completed successfully')
 	data: T = Field(description='The actual output data matching the requested schema')
 	files_to_display: list[str] | None = Field(default=[])
+
+
+class StructuredOutputAction(StructuredDoneInput[T], Generic[T]):
+	"""Compatibility wrapper for legacy action-list structured completion."""
 
 
 class SwitchTabAction(BaseModel):
@@ -147,6 +158,36 @@ class NoParamsAction(BaseModel):
 
 	# Optional field required by Gemini API which errors on empty objects in response_schema
 	description: str | None = Field(None, description='Optional description for the action')
+
+
+class WaitAction(BaseModel):
+	seconds: int = Field(default=3, ge=0, le=30, description='Seconds to wait before continuing')
+
+
+class FindTextAction(BaseModel):
+	text: str = Field(description='Exact text to scroll into view')
+
+
+class WriteFileAction(BaseModel):
+	file_name: str
+	content: str
+	append: bool = False
+	trailing_newline: bool = True
+	leading_newline: bool = False
+
+
+class ReplaceFileAction(BaseModel):
+	file_name: str
+	old_str: str
+	new_str: str
+
+
+class ReadFileAction(BaseModel):
+	file_name: str
+
+
+class EvaluateAction(BaseModel):
+	code: str = Field(description='JavaScript code to execute in the current browser page')
 
 
 class ScreenshotAction(BaseModel):

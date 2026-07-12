@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import logging
-from typing import Literal
+from browser_use.agent.runtime.model_context import ModelContextManager
 
 from browser_use.agent.message_manager.safe_string import MessagePart
 from browser_use.agent.message_manager.views import (

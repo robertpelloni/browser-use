@@ -65,6 +65,7 @@ class MessageHistory(BaseModel):
 	"""History of messages"""
 
 	system_message: BaseMessage | None = None
+	native_tool_protocol_messages: list[BaseMessage] = Field(default_factory=list)
 	state_message: BaseMessage | None = None
 	context_messages: list[BaseMessage] = Field(default_factory=list)
 	model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -74,6 +75,7 @@ class MessageHistory(BaseModel):
 		messages = []
 		if self.system_message:
 			messages.append(self.system_message)
+		messages.extend(self.native_tool_protocol_messages)
 		if self.state_message:
 			messages.append(self.state_message)
 		messages.extend(self.context_messages)
@@ -93,6 +95,7 @@ class MessageManagerState(BaseModel):
 	"""Holds the state for MessageManager"""
 
 	history: MessageHistory = Field(default_factory=MessageHistory)
+	context_items: list[Any] = Field(default_factory=list)
 	tool_id: int = 1
 	agent_history_items: list[HistoryItem] = Field(
 		default_factory=lambda: [HistoryItem(step_number=0, system_message='Agent initialized')]

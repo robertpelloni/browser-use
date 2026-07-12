@@ -1,51 +1,65 @@
 import asyncio
-import gc
-import inspect
-import json
 import logging
-import re
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
-from urllib.parse import urlparse
-
-if TYPE_CHECKING:
-	from browser_use.skills.views import Skill
+from typing import Any, Generic, Literal, TypeVar, cast
 
 from dotenv import load_dotenv
 
 from browser_use.agent.cloud_events import (
-	CreateAgentOutputFileEvent,
-	CreateAgentSessionEvent,
 	CreateAgentStepEvent,
-	CreateAgentTaskEvent,
-	UpdateAgentTaskEvent,
 )
 from browser_use.agent.message_manager.utils import save_conversation
 from browser_use.llm.base import BaseChatModel
-from browser_use.llm.exceptions import ModelProviderError, ModelRateLimitError
-from browser_use.llm.messages import BaseMessage, ContentPartImageParam, ContentPartTextParam, UserMessage
+from browser_use.llm.messages import BaseMessage, ContentPartImageParam, ContentPartTextParam
 from browser_use.tokens.service import TokenCost
 
 load_dotenv()
 
 from bubus import EventBus
-from pydantic import BaseModel, ValidationError
 from uuid_extensions import uuid7str
 
 from browser_use import Browser, BrowserProfile, BrowserSession
-from browser_use.agent.judge import construct_judge_messages
+from browser_use.agent.action_execution import AgentActionExecutionMixin
+from browser_use.agent.configuration import AgentConfigurationMixin
+from browser_use.agent.files import AgentFileSystemMixin
+from browser_use.agent.initial_actions import AgentInitialActionsMixin
+from browser_use.agent.judge import AgentJudgeMixin
+from browser_use.agent.lifecycle import AgentLifecycleMixin
+from browser_use.agent.llm_debug_trace import (
+	append_step_debug_summary,
+	is_llm_debug_trace_enabled,
+	llm_debug_trace_path,
+	write_browser_debug_snapshot,
+	write_debug_run_manifest,
+	write_model_input_snapshot,
+	write_run_debug_summary,
+)
 
 # Lazy import for gif to avoid heavy agent.views import at startup
 # from browser_use.agent.gif import create_history_gif
-from browser_use.agent.message_manager.service import (
-	MessageManager,
-)
+from browser_use.agent.model_io import AgentModelIOMixin
+from browser_use.agent.planning import AgentPlanningMixin
 from browser_use.agent.prompts import SystemPrompt
+from browser_use.agent.rerun import AgentRerunMixin
+from browser_use.agent.run_logging import AgentRunLoggingMixin
+from browser_use.agent.runtime import (
+	AgentRuntimeEventBridge,
+	BrowserAgentSession,
+	BrowserRunConfig,
+	BrowserRuntimeEventTypes,
+	BrowserSkill,
+	BrowserSkillRegistry,
+	ModelCapabilities,
+)
+from browser_use.agent.runtime.model_context import ModelContextManager
+from browser_use.agent.skills import AgentSkillMixin
+from browser_use.agent.variables import AgentVariableMixin
 from browser_use.agent.views import (
 	ActionResult,
+	AgentConfig,
 	AgentError,
 	AgentHistory,
 	AgentHistoryList,
@@ -55,22 +69,15 @@ from browser_use.agent.views import (
 	AgentStepInfo,
 	AgentStructuredOutput,
 	BrowserStateHistory,
-	DetectedVariable,
-	JudgementResult,
 	MessageCompactionSettings,
-	PlanItem,
 	StepMetadata,
 )
 from browser_use.browser.events import _get_timeout
 from browser_use.browser.session import DEFAULT_BROWSER_PROFILE
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.config import CONFIG
-from browser_use.dom.views import DOMInteractedElement, MatchLevel
-from browser_use.filesystem.file_system import FileSystem
 from browser_use.observability import observe, observe_debug
 from browser_use.telemetry.service import ProductTelemetry
-from browser_use.telemetry.views import AgentTelemetryEvent
-from browser_use.tools.registry.views import ActionModel
 from browser_use.tools.service import Tools
 from browser_use.utils import (
 	_log_pretty_path,
@@ -85,51 +92,52 @@ from browser_use.utils import (
 logger = logging.getLogger(__name__)
 
 
-def log_response(response: AgentOutput, registry=None, logger=None) -> None:
-	"""Utility function to log the model's response."""
-
-	# Use module logger if no logger provided
-	if logger is None:
-		logger = logging.getLogger(__name__)
-
-	# Only log thinking if it's present
-	if response.current_state.thinking:
-		logger.debug(f'💡 Thinking:\n{response.current_state.thinking}')
-
-	# Only log evaluation if it's not empty
-	eval_goal = response.current_state.evaluation_previous_goal
-	if eval_goal:
-		if 'success' in eval_goal.lower():
-			emoji = '👍'
-			# Green color for success
-			logger.info(f'  \033[32m{emoji} Eval: {eval_goal}\033[0m')
-		elif 'failure' in eval_goal.lower():
-			emoji = '⚠️'
-			# Red color for failure
-			logger.info(f'  \033[31m{emoji} Eval: {eval_goal}\033[0m')
-		else:
-			emoji = '❔'
-			# No color for unknown/neutral
-			logger.info(f'  {emoji} Eval: {eval_goal}')
-
-	# Always log memory if present
-	if response.current_state.memory:
-		logger.info(f'  🧠 Memory: {response.current_state.memory}')
-
-	# Only log next goal if it's not empty
-	next_goal = response.current_state.next_goal
-	if next_goal:
-		# Blue color for next goal
-		logger.info(f'  \033[34m🎯 Next goal: {next_goal}\033[0m')
-
-
 Context = TypeVar('Context')
 
 
 AgentHookFunc = Callable[['Agent'], Awaitable[None]]
 
 
-class Agent(Generic[Context, AgentStructuredOutput]):
+class Agent(
+	AgentFileSystemMixin,
+	AgentActionExecutionMixin,
+	AgentConfigurationMixin,
+	AgentModelIOMixin,
+	AgentJudgeMixin,
+	AgentRunLoggingMixin,
+	AgentSkillMixin,
+	AgentPlanningMixin,
+	AgentRerunMixin,
+	AgentInitialActionsMixin,
+	AgentVariableMixin,
+	AgentLifecycleMixin,
+	Generic[Context, AgentStructuredOutput],
+):
+	@classmethod
+	def from_config(
+		cls,
+		task: str,
+		llm: BaseChatModel | None = None,
+		config: AgentConfig | dict[str, Any] | None = None,
+		**overrides: Any,
+	) -> 'Agent[Context, AgentStructuredOutput]':
+		"""Construct an Agent from a grouped public config object.
+
+		``overrides`` are applied after ``config`` and use the same names as the
+		legacy ``Agent(...)`` keyword arguments.
+		"""
+		if config is None:
+			config_kwargs: dict[str, Any] = {}
+		elif isinstance(config, dict):
+			config_kwargs = AgentConfig.model_validate(config).to_agent_kwargs()
+		elif isinstance(config, AgentConfig):
+			config_kwargs = config.to_agent_kwargs()
+		else:
+			raise TypeError('config must be an AgentConfig, dict, or None')
+
+		config_kwargs.update(overrides)
+		return cls(task=task, llm=llm, **config_kwargs)
+
 	@time_execution_sync('--init')
 	def __init__(
 		self,
@@ -191,6 +199,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		pricing_url: str | None = None,
 		display_files_in_done_text: bool = True,
 		include_tool_call_examples: bool = False,
+		use_native_tool_calls: bool | None = None,
+		legacy_action_output: bool = False,
 		vision_detail_level: Literal['auto', 'low', 'high'] = 'auto',
 		llm_timeout: int | None = None,
 		step_timeout: int = 180,
@@ -232,8 +242,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 				llm = ChatBrowserUse()
 
+		self.model_capabilities = ModelCapabilities.from_llm(llm)
+		if legacy_action_output and use_native_tool_calls is True:
+			raise ValueError('Cannot set both legacy_action_output=True and use_native_tool_calls=True.')
+		if legacy_action_output:
+			use_native_tool_calls = False
+		elif use_native_tool_calls is None:
+			use_native_tool_calls = self.model_capabilities.native_tool_calling
+		use_native_tool_calls = bool(use_native_tool_calls)
+
 		# set flashmode = True if llm is ChatBrowserUse
-		if llm.provider == 'browser-use':
+		if self.model_capabilities.prefers_flash_mode:
 			flash_mode = True
 
 		# Flash mode strips plan fields from the output schema, so planning is structurally impossible
@@ -257,22 +276,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Set timeout based on model name if not explicitly provided
 		if llm_timeout is None:
-
-			def _get_model_timeout(llm_model: BaseChatModel) -> int:
-				"""Determine timeout based on model name"""
-				model_name = getattr(llm_model, 'model', '').lower()
-				if 'gemini' in model_name:
-					if '3-pro' in model_name:
-						return 90
-					return 75
-				elif 'groq' in model_name:
-					return 30
-				elif 'o3' in model_name or 'claude' in model_name or 'sonnet' in model_name or 'deepseek' in model_name:
-					return 90
-				else:
-					return 75  # Default timeout
-
-			llm_timeout = _get_model_timeout(llm)
+			llm_timeout = self.model_capabilities.default_timeout_s
 
 		self.id = task_id or uuid7str()
 		self.task_id: str = self.id
@@ -338,6 +342,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Skills integration - use injected service or create from skill_ids
 		self.skill_service = None
 		self._skills_registered = False
+		self.runtime_skill_registry = BrowserSkillRegistry.default()
 		if skill_service is not None:
 			self.skill_service = skill_service
 		elif skill_ids:
@@ -405,6 +410,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			page_extraction_llm=page_extraction_llm,
 			calculate_cost=calculate_cost,
 			include_tool_call_examples=include_tool_call_examples,
+			use_native_tool_calls=use_native_tool_calls,
+			legacy_action_output=legacy_action_output,
 			llm_timeout=llm_timeout,
 			step_timeout=step_timeout,
 			final_response_after_failure=final_response_after_failure,
@@ -445,6 +452,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		timestamp = int(time.time())
 		base_tmp = Path(tempfile.gettempdir())
 		self.agent_directory = base_tmp / f'browser_use_agent_{self.id}_{timestamp}'
+		if is_llm_debug_trace_enabled(self.logger):
+			self.logger.debug(f'🧾 LLM debug trace: {llm_debug_trace_path(self.agent_directory)}')
 
 		# Initialize file system and screenshot service
 		self._set_file_system(file_system_path)
@@ -469,17 +478,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Verify we can connect to the model
 		self._verify_and_setup_llm()
 
-		# TODO: move this logic to the LLMs
-		# Handle users trying to use use_vision=True with DeepSeek models
-		if 'deepseek' in self.llm.model.lower():
-			self.logger.warning('⚠️ DeepSeek models do not support use_vision=True yet. Setting use_vision=False for now...')
-			self.settings.use_vision = False
-
-		# Handle users trying to use use_vision=True with XAI models that don't support it
-		# grok-3 variants and grok-code don't support vision; grok-2 and grok-4 do
-		model_lower = self.llm.model.lower()
-		if 'grok-3' in model_lower or 'grok-code' in model_lower:
-			self.logger.warning('⚠️ This XAI model does not support use_vision=True yet. Setting use_vision=False for now...')
+		if self.model_capabilities.unsupported_vision_reason:
+			self.logger.warning(f'⚠️ {self.model_capabilities.unsupported_vision_reason} Setting use_vision=False for now...')
 			self.settings.use_vision = False
 
 		logger.debug(
@@ -491,17 +491,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Store llm_screenshot_size in browser_session so tools can access it
 		self.browser_session.llm_screenshot_size = llm_screenshot_size
 
-		# Check if LLM is ChatAnthropic instance
-		from browser_use.llm.anthropic.chat import ChatAnthropic
-
-		is_anthropic = isinstance(self.llm, ChatAnthropic)
-
-		# Check if model is a browser-use fine-tuned model (uses simplified prompts)
-		is_browser_use_model = 'browser-use/' in self.llm.model.lower()
-
-		# Initialize message manager with state
+		# Initialize model context with state
 		# Initial system prompt with all actions - will be updated during each step
-		self._message_manager = MessageManager(
+		self._message_manager = ModelContextManager(
 			task=self.task,
 			system_message=SystemPrompt(
 				max_actions_per_step=self.settings.max_actions_per_step,
@@ -509,9 +501,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				extend_system_message=extend_system_message,
 				use_thinking=self.settings.use_thinking,
 				flash_mode=self.settings.flash_mode,
-				is_anthropic=is_anthropic,
-				is_browser_use_model=is_browser_use_model,
-				model_name=self.llm.model,
+				is_anthropic=self.model_capabilities.is_anthropic,
+				is_browser_use_model=self.model_capabilities.uses_browser_use_prompt,
+				is_anthropic_4_5=self.model_capabilities.is_anthropic_4_5,
+				model_name=self.model_capabilities.model_name,
+				use_native_tool_calls=self.settings.use_native_tool_calls,
 			).get_system_message(),
 			file_system=self.file_system,
 			state=self.state.message_manager_state,
@@ -590,6 +584,22 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Default to ~/.config/browseruse/events/{agent_session_id}.jsonl
 		# wal_path = CONFIG.BROWSER_USE_CONFIG_DIR / 'events' / f'{self.session_id}.jsonl'
 		self.eventbus = EventBus(name=f'Agent_{str(self.id)[-4:]}')
+		self.runtime_session = BrowserAgentSession.create(
+			task=self.task,
+			llm=self.llm,
+			config=BrowserRunConfig(
+				run_id=self.session_id,
+				max_actions_per_step=self.settings.max_actions_per_step,
+				runtime_mode='legacy',
+				use_native_tool_calls=self.settings.use_native_tool_calls,
+				legacy_action_output=self.settings.legacy_action_output,
+				stream_events=True,
+			),
+			metadata={'agent_id': self.id, 'task_id': self.task_id},
+		)
+		self.runtime_events = AgentRuntimeEventBridge(agent=self, runtime_session=self.runtime_session)
+		self.runtime_events.attach()
+		self.last_typed_context = None
 
 		if self.settings.save_conversation_path:
 			self.settings.save_conversation_path = Path(self.settings.save_conversation_path).expanduser().resolve()
@@ -606,387 +616,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._external_pause_event = asyncio.Event()
 		self._external_pause_event.set()
 
-	def _enhance_task_with_schema(self, task: str, output_model_schema: type[AgentStructuredOutput] | None) -> str:
-		"""Enhance task description with output schema information if provided."""
-		if output_model_schema is None:
-			return task
-
-		try:
-			schema = output_model_schema.model_json_schema()
-			import json
-
-			schema_json = json.dumps(schema, indent=2)
-
-			enhancement = f'\nExpected output format: {output_model_schema.__name__}\n{schema_json}'
-			return task + enhancement
-		except Exception as e:
-			self.logger.debug(f'Could not parse output schema: {e}')
-
-		return task
-
-	@property
-	def logger(self) -> logging.Logger:
-		"""Get instance-specific logger with task ID in the name"""
-		# logger may be called in __init__ so we don't assume self.* attributes have been initialized
-		_task_id = task_id[-4:] if (task_id := getattr(self, 'task_id', None)) else '----'
-		_browser_session_id = browser_session.id[-4:] if (browser_session := getattr(self, 'browser_session', None)) else '----'
-		_current_target_id = (
-			browser_session.agent_focus_target_id[-2:]
-			if (browser_session := getattr(self, 'browser_session', None)) and browser_session.agent_focus_target_id
-			else '--'
-		)
-		return logging.getLogger(f'browser_use.Agent🅰 {_task_id} ⇢ 🅑 {_browser_session_id} 🅣 {_current_target_id}')
-
-	@property
-	def browser_profile(self) -> BrowserProfile:
-		assert self.browser_session is not None, 'BrowserSession is not set up'
-		return self.browser_session.browser_profile
-
-	@property
-	def is_using_fallback_llm(self) -> bool:
-		"""Check if the agent is currently using the fallback LLM."""
-		return self._using_fallback_llm
-
-	@property
-	def current_llm_model(self) -> str:
-		"""Get the model name of the currently active LLM."""
-		return self.llm.model if hasattr(self.llm, 'model') else 'unknown'
-
-	async def _check_and_update_downloads(self, context: str = '') -> None:
-		"""Check for new downloads and update available file paths."""
-		if not self.has_downloads_path:
-			return
-
-		assert self.browser_session is not None, 'BrowserSession is not set up'
-
-		try:
-			current_downloads = self.browser_session.downloaded_files
-			if current_downloads != self._last_known_downloads:
-				self._update_available_file_paths(current_downloads)
-				self._last_known_downloads = current_downloads
-				if context:
-					self.logger.debug(f'📁 {context}: Updated available files')
-		except Exception as e:
-			error_context = f' {context}' if context else ''
-			self.logger.debug(f'📁 Failed to check for downloads{error_context}: {type(e).__name__}: {e}')
-
-	def _update_available_file_paths(self, downloads: list[str]) -> None:
-		"""Update available_file_paths with downloaded files."""
-		if not self.has_downloads_path:
-			return
-
-		current_files = set(self.available_file_paths or [])
-		new_files = set(downloads) - current_files
-
-		if new_files:
-			self.available_file_paths = list(current_files | new_files)
-
-			self.logger.info(
-				f'📁 Added {len(new_files)} downloaded files to available_file_paths (total: {len(self.available_file_paths)} files)'
-			)
-			for file_path in new_files:
-				self.logger.info(f'📄 New file available: {file_path}')
-		else:
-			self.logger.debug(f'📁 No new downloads detected (tracking {len(current_files)} files)')
-
-	def _set_file_system(self, file_system_path: str | None = None) -> None:
-		# Check for conflicting parameters
-		if self.state.file_system_state and file_system_path:
-			raise ValueError(
-				'Cannot provide both file_system_state (from agent state) and file_system_path. '
-				'Either restore from existing state or create new file system at specified path, not both.'
-			)
-
-		# Check if we should restore from existing state first
-		if self.state.file_system_state:
-			try:
-				# Restore file system from state at the exact same location
-				self.file_system = FileSystem.from_state(self.state.file_system_state)
-				# The parent directory of base_dir is the original file_system_path
-				self.file_system_path = str(self.file_system.base_dir)
-				self.logger.debug(f'💾 File system restored from state to: {self.file_system_path}')
-				return
-			except Exception as e:
-				self.logger.error(f'💾 Failed to restore file system from state: {e}')
-				raise e
-
-		# Initialize new file system
-		try:
-			if file_system_path:
-				self.file_system = FileSystem(file_system_path)
-				self.file_system_path = file_system_path
-			else:
-				# Use the agent directory for file system
-				self.file_system = FileSystem(self.agent_directory)
-				self.file_system_path = str(self.agent_directory)
-		except Exception as e:
-			self.logger.error(f'💾 Failed to initialize file system: {e}.')
-			raise e
-
-		# Save file system state to agent state
-		self.state.file_system_state = self.file_system.get_state()
-
-		self.logger.debug(f'💾 File system path: {self.file_system_path}')
-
-	def _set_screenshot_service(self) -> None:
-		"""Initialize screenshot service using agent directory"""
-		try:
-			from browser_use.screenshots.service import ScreenshotService
-
-			self.screenshot_service = ScreenshotService(self.agent_directory)
-			self.logger.debug(f'📸 Screenshot service initialized in: {self.agent_directory}/screenshots')
-		except Exception as e:
-			self.logger.error(f'📸 Failed to initialize screenshot service: {e}.')
-			raise e
-
-	def save_file_system_state(self) -> None:
-		"""Save current file system state to agent state"""
-		if self.file_system:
-			self.state.file_system_state = self.file_system.get_state()
-		else:
-			self.logger.error('💾 File system is not set up. Cannot save state.')
-			raise ValueError('File system is not set up. Cannot save state.')
-
-	def _set_browser_use_version_and_source(self, source_override: str | None = None) -> None:
-		"""Get the version from pyproject.toml and determine the source of the browser-use package"""
-		# Use the helper function for version detection
-		version = get_browser_use_version()
-
-		# Determine source
-		try:
-			package_root = Path(__file__).parent.parent.parent
-			repo_files = ['.git', 'README.md', 'docs', 'examples']
-			if all(Path(package_root / file).exists() for file in repo_files):
-				source = 'git'
-			else:
-				source = 'pip'
-		except Exception as e:
-			self.logger.debug(f'Error determining source: {e}')
-			source = 'unknown'
-
-		if source_override is not None:
-			source = source_override
-		# self.logger.debug(f'Version: {version}, Source: {source}')  # moved later to _log_agent_run so that people are more likely to include it in copy-pasted support ticket logs
-		self.version = version
-		self.source = source
-
-	def _setup_action_models(self) -> None:
-		"""Setup dynamic action models from tools registry"""
-		# Initially only include actions with no filters
-		self.ActionModel = self.tools.registry.create_action_model()
-		# Create output model with the dynamic actions
-		if self.settings.flash_mode:
-			self.AgentOutput = AgentOutput.type_with_custom_actions_flash_mode(self.ActionModel)
-		elif self.settings.use_thinking:
-			self.AgentOutput = AgentOutput.type_with_custom_actions(self.ActionModel)
-		else:
-			self.AgentOutput = AgentOutput.type_with_custom_actions_no_thinking(self.ActionModel)
-
-		# used to force the done action when max_steps is reached
-		self.DoneActionModel = self.tools.registry.create_action_model(include_actions=['done'])
-		if self.settings.flash_mode:
-			self.DoneAgentOutput = AgentOutput.type_with_custom_actions_flash_mode(self.DoneActionModel)
-		elif self.settings.use_thinking:
-			self.DoneAgentOutput = AgentOutput.type_with_custom_actions(self.DoneActionModel)
-		else:
-			self.DoneAgentOutput = AgentOutput.type_with_custom_actions_no_thinking(self.DoneActionModel)
-
-	def _get_skill_slug(self, skill: 'Skill', all_skills: list['Skill']) -> str:
-		"""Generate a clean slug from skill title for action names
-
-		Converts title to lowercase, removes special characters, replaces spaces with underscores.
-		Adds UUID suffix if there are duplicate slugs.
-
-		Args:
-			skill: The skill to get slug for
-			all_skills: List of all skills to check for duplicates
-
-		Returns:
-			Slug like "cloned_github_stars_tracker" or "get_weather_data_a1b2" if duplicate
-
-		Examples:
-			"[Cloned] Github Stars Tracker" -> "cloned_github_stars_tracker"
-			"Get Weather Data" -> "get_weather_data"
-		"""
-		import re
-
-		# Remove special characters and convert to lowercase
-		slug = re.sub(r'[^\w\s]', '', skill.title.lower())
-		# Replace whitespace and hyphens with underscores
-		slug = re.sub(r'[\s\-]+', '_', slug)
-		# Remove leading/trailing underscores
-		slug = slug.strip('_')
-
-		# Check for duplicates and add UUID suffix if needed
-		same_slug_count = sum(
-			1 for s in all_skills if re.sub(r'[\s\-]+', '_', re.sub(r'[^\w\s]', '', s.title.lower()).strip('_')) == slug
-		)
-		if same_slug_count > 1:
-			return f'{slug}_{skill.id[:4]}'
-		else:
-			return slug
-
-	async def _register_skills_as_actions(self) -> None:
-		"""Register each skill as a separate action using slug as action name"""
-		if not self.skill_service or self._skills_registered:
-			return
-
-		self.logger.info('🔧 Registering skill actions...')
-
-		# Fetch all skills (auto-initializes if needed)
-		skills = await self.skill_service.get_all_skills()
-
-		if not skills:
-			self.logger.warning('No skills loaded from SkillService')
-			return
-
-		# Register each skill as its own action
-		for skill in skills:
-			slug = self._get_skill_slug(skill, skills)
-			param_model = skill.parameters_pydantic(exclude_cookies=True)
-
-			# Create description with skill title in quotes
-			description = f'{skill.description} (Skill: "{skill.title}")'
-
-			# Create handler for this specific skill
-			def make_skill_handler(skill_id: str):
-				async def skill_handler(params: BaseModel) -> ActionResult:
-					"""Execute a specific skill"""
-					assert self.skill_service is not None, 'SkillService not initialized'
-
-					# Convert parameters to dict
-					if isinstance(params, BaseModel):
-						skill_params = params.model_dump()
-					elif isinstance(params, dict):
-						skill_params = params
-					else:
-						return ActionResult(extracted_content=None, error=f'Invalid parameters type: {type(params)}')
-
-					# Get cookies from browser
-					_cookies = await self.browser_session.cookies()
-
-					try:
-						result = await self.skill_service.execute_skill(
-							skill_id=skill_id, parameters=skill_params, cookies=_cookies
-						)
-
-						if result.success:
-							return ActionResult(
-								extracted_content=str(result.result) if result.result else None,
-								error=None,
-							)
-						else:
-							return ActionResult(extracted_content=None, error=result.error or 'Skill execution failed')
-					except Exception as e:
-						# Check if it's a MissingCookieException
-						if type(e).__name__ == 'MissingCookieException':
-							# Format: "Missing cookies (name): description"
-							cookie_name = getattr(e, 'cookie_name', 'unknown')
-							cookie_description = getattr(e, 'cookie_description', str(e))
-							error_msg = f'Missing cookies ({cookie_name}): {cookie_description}'
-							return ActionResult(extracted_content=None, error=error_msg)
-						return ActionResult(extracted_content=None, error=f'Skill execution error: {type(e).__name__}: {e}')
-
-				return skill_handler
-
-			# Create the handler for this skill
-			handler = make_skill_handler(skill.id)
-			handler.__name__ = slug
-
-			# Register the action with the slug as the action name
-			self.tools.registry.action(description=description, param_model=param_model)(handler)
-
-		# Mark as registered
-		self._skills_registered = True
-
-		# Rebuild action models to include the new skill actions
-		self._setup_action_models()
-
-		# Reconvert initial actions with the new ActionModel type if they exist
-		if self.initial_actions:
-			# Convert back to dict form first
-			initial_actions_dict = []
-			for action in self.initial_actions:
-				action_dump = action.model_dump(exclude_unset=True)
-				initial_actions_dict.append(action_dump)
-			# Reconvert using new ActionModel
-			self.initial_actions = self._convert_initial_actions(initial_actions_dict)
-
-		self.logger.info(f'✓ Registered {len(skills)} skill actions')
-
-	async def _get_unavailable_skills_info(self) -> str:
-		"""Get information about skills that are unavailable due to missing cookies
-
-		Returns:
-			Formatted string describing unavailable skills and how to make them available
-		"""
-		if not self.skill_service:
-			return ''
-
-		try:
-			# Get all skills
-			skills = await self.skill_service.get_all_skills()
-			if not skills:
-				return ''
-
-			# Get current cookies
-			current_cookies = await self.browser_session.cookies()
-			cookie_dict = {cookie['name']: cookie['value'] for cookie in current_cookies}
-
-			# Check each skill for missing required cookies
-			unavailable_skills: list[dict[str, Any]] = []
-
-			for skill in skills:
-				# Get cookie parameters for this skill
-				cookie_params = [p for p in skill.parameters if p.type == 'cookie']
-
-				if not cookie_params:
-					# No cookies needed, skip
-					continue
-
-				# Check for missing required cookies
-				missing_cookies: list[dict[str, str]] = []
-				for cookie_param in cookie_params:
-					is_required = cookie_param.required if cookie_param.required is not None else True
-
-					if is_required and cookie_param.name not in cookie_dict:
-						missing_cookies.append(
-							{'name': cookie_param.name, 'description': cookie_param.description or 'No description provided'}
-						)
-
-				if missing_cookies:
-					unavailable_skills.append(
-						{
-							'id': skill.id,
-							'title': skill.title,
-							'description': skill.description,
-							'missing_cookies': missing_cookies,
-						}
-					)
-
-			if not unavailable_skills:
-				return ''
-
-			# Format the unavailable skills info with slugs
-			lines = ['Unavailable Skills (missing required cookies):']
-			for skill_info in unavailable_skills:
-				# Get the full skill object to use the slug helper
-				skill_obj = next((s for s in skills if s.id == skill_info['id']), None)
-				slug = self._get_skill_slug(skill_obj, skills) if skill_obj else skill_info['title']
-				title = skill_info['title']
-
-				lines.append(f'\n  • {slug} ("{title}")')
-				lines.append(f'    Description: {skill_info["description"]}')
-				lines.append('    Missing cookies:')
-				for cookie in skill_info['missing_cookies']:
-					lines.append(f'      - {cookie["name"]}: {cookie["description"]}')
-
-			return '\n'.join(lines)
-
-		except Exception as e:
-			self.logger.error(f'Error getting unavailable skills info: {type(e).__name__}: {e}')
-			return ''
-
 	def add_new_task(self, new_task: str) -> None:
 		"""Add a new task to the agent, keeping the same task_id as tasks are continuous"""
 		# Simply delegate to message manager - no need for new task_id or events
@@ -995,6 +624,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._message_manager.add_new_task(new_task)
 		# Mark as follow-up task and recreate eventbus (gets shut down after each run)
 		self.state.follow_up_task = True
+		self.runtime_session.task = new_task
 		# Reset control flags so agent can continue
 		self.state.stopped = False
 		self.state.paused = False
@@ -1094,6 +724,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self.skill_service is not None:
 			unavailable_skills_info = await self._get_unavailable_skills_info()
 
+		selected_runtime_skills = self._select_runtime_skills(browser_state_summary)
+
 		# Render plan description for injection into agent context
 		plan_description = self._render_plan_description()
 
@@ -1118,8 +750,23 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			sensitive_data=self.sensitive_data,
 			available_file_paths=self.available_file_paths,  # Always pass current available_file_paths
 			unavailable_skills_info=unavailable_skills_info,
+			selected_runtime_skills=selected_runtime_skills,
 			plan_description=plan_description,
 			skip_state_update=True,
+		)
+		self.last_typed_context = self._message_manager.last_typed_context
+		if self.last_typed_context is None:
+			raise RuntimeError('MessageManager did not build typed context for the current step.')
+		rendered_typed_context = self.last_typed_context.render()
+		await self.runtime_events.emit_runtime_event(
+			BrowserRuntimeEventTypes.CONTEXT_BUILT,
+			payload={
+				'step': self.state.n_steps,
+				'item_count': len(self.last_typed_context.items),
+				'rendered_chars': len(rendered_typed_context),
+				'legacy_message_count': len(self._message_manager.state.history.get_messages()),
+				'runtime_skill_count': len(selected_runtime_skills),
+			},
 		)
 
 		await self._inject_budget_warning(step_info)
@@ -1130,6 +777,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		await self._force_done_after_last_step(step_info)
 		await self._force_done_after_failure()
 		return browser_state_summary
+
+	def _select_runtime_skills(self, browser_state_summary: BrowserStateSummary) -> list[BrowserSkill]:
+		recent_failures = [
+			result.error for result in self.state.last_result or [] if result.error is not None and result.error.strip()
+		]
+		return self.runtime_skill_registry.select(
+			task=self.task,
+			url=browser_state_summary.url,
+			recent_failures=recent_failures,
+		)
 
 	async def _maybe_compact_messages(self, step_info: AgentStepInfo | None = None) -> None:
 		"""Optionally compact message history to keep prompts small."""
@@ -1148,6 +805,14 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 	async def _get_next_action(self, browser_state_summary: BrowserStateSummary) -> None:
 		"""Execute LLM interaction with parallel tasks for true parallel execution"""
 		input_messages = self._message_manager.get_messages()
+		await write_model_input_snapshot(
+			agent_directory=self.agent_directory,
+			logger=self.logger,
+			step=self.state.n_steps,
+			session_id=self.session_id,
+			messages=input_messages,
+			typed_context=self.last_typed_context,
+		)
 		self.logger.debug(
 			f'🤖 Step {self.state.n_steps}: Calling LLM with {len(input_messages)} messages (model: {self.llm.model})...'
 		)
@@ -1325,7 +990,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self.state.last_model_output is None:
 			raise ValueError('No model output to execute actions from')
 
-		result = await self.multi_act(self.state.last_model_output.action)
+		if self.settings.use_native_tool_calls and self.state.last_model_output.native_tool_calls:
+			result, native_results = await self.multi_act_native(self.state.last_model_output.native_tool_calls)
+			self.state.last_model_output.set_native_tool_results(native_results)
+		else:
+			result = await self.multi_act(self.state.last_model_output.action)
 		self.state.last_result = result
 
 	@observe_debug(ignore_input=True, ignore_output=True, name='post_process_parallel')
@@ -1502,6 +1171,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				metadata,
 				state_message=self._message_manager.last_state_message_text,
 			)
+			await append_step_debug_summary(
+				agent_directory=self.agent_directory,
+				logger=self.logger,
+				step=self.state.n_steps,
+				session_id=self.session_id,
+				model_output=self.state.last_model_output,
+				results=self.state.last_result,
+				metadata=metadata,
+				browser_state_summary=browser_state_summary,
+			)
 
 		# Log step completion summary
 		summary_message = self._log_step_completion_summary(self.step_start_time, self.state.last_result)
@@ -1528,7 +1207,14 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				actions_data,
 				browser_state_summary,
 			)
-			self.eventbus.dispatch(step_event)
+			await self.runtime_events.emit_runtime_event(
+				BrowserRuntimeEventTypes.TURN_COMPLETED,
+				payload={
+					'step': self.state.n_steps,
+					'actions': actions_data,
+					'legacy_step_event': step_event,
+				},
+			)
 
 		# Increment step counter after step is fully completed
 		self.state.n_steps += 1
@@ -2455,11 +2141,13 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if self.settings.use_judge:
 				await self._judge_and_log()
 
-			if self.register_done_callback:
-				if inspect.iscoroutinefunction(self.register_done_callback):
-					await self.register_done_callback(self.history)
-				else:
-					self.register_done_callback(self.history)
+			await self.runtime_events.emit_terminal_event(
+				max_steps=step_info.max_steps if step_info is not None else self.state.n_steps,
+				agent_run_error=None,
+				skip_telemetry=True,
+				skip_cloud_events=True,
+				skip_gif=True,
+			)
 			return True, True
 
 		return False, False
@@ -2664,12 +2352,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if self.settings.use_judge:
 				await self._judge_and_log()
 
-			if self.register_done_callback:
-				if inspect.iscoroutinefunction(self.register_done_callback):
-					await self.register_done_callback(self.history)
-				else:
-					self.register_done_callback(self.history)
-
 			return True
 
 		return False
@@ -2688,6 +2370,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		agent_run_error: str | None = None  # Initialize error tracking variable
 		self._force_exit_telemetry_logged = False  # ADDED: Flag for custom telemetry on force exit
 		should_delay_close = False
+		self.runtime_session.config.max_steps = max_steps
 
 	async def _setup_run_environment(self, loop, max_steps: int):
 		"""Setup signal handler and environment for agent run"""
@@ -2828,17 +2511,19 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			
 		return self.state.history.is_done()
 
-			# Only dispatch session events if this is the first run
-			if not self.state.session_initialized:
-				self.logger.debug('📡 Dispatching CreateAgentSessionEvent...')
-				# Emit CreateAgentSessionEvent at the START of run()
-				self.eventbus.dispatch(CreateAgentSessionEvent.from_agent(self))
-
-				self.state.session_initialized = True
-
-			self.logger.debug('📡 Dispatching CreateAgentTaskEvent...')
-			# Emit CreateAgentTaskEvent at the START of run()
-			self.eventbus.dispatch(CreateAgentTaskEvent.from_agent(self))
+			await self.runtime_events.emit_runtime_event(BrowserRuntimeEventTypes.RUN_STARTED, payload={'max_steps': max_steps})
+			await write_debug_run_manifest(
+				agent_directory=self.agent_directory,
+				logger=self.logger,
+				session_id=self.session_id,
+				agent_id=self.id,
+				task_id=self.task_id,
+				task=self.task,
+				llm=self.llm,
+				settings=self.settings,
+				browser_session=self.browser_session,
+				max_steps=max_steps,
+			)
 
 			# Log startup message on first step (only if we haven't already done steps)
 			self._log_first_step_startup()
@@ -2988,14 +2673,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			raise e
 
 		finally:
+			self.logger.debug('🧹 Agent cleanup: start')
 			if should_delay_close and self._demo_mode_enabled and agent_run_error is None:
 				await asyncio.sleep(30)
 			if agent_run_error:
 				await self._demo_mode_log(f'Agent stopped: {agent_run_error}', 'error', {'tag': 'run'})
 			# Log token usage summary
+			self.logger.debug('🧹 Agent cleanup: logging token usage')
 			await self.token_cost_service.log_usage_summary()
 
 			# Unregister signal handlers before cleanup
+			self.logger.debug('🧹 Agent cleanup: unregistering signal handler')
 			signal_handler.unregister()
 
 			# Handle telemetry logging
@@ -3055,30 +2743,29 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				# ADDED: Info message when custom telemetry for SIGINT was already logged
 				self.logger.debug('Telemetry for force exit (SIGINT) was logged by custom exit callback.')
 
-			# NOTE: CreateAgentSessionEvent and CreateAgentTaskEvent are now emitted at the START of run()
-			# to match backend requirements for CREATE events to be fired when entities are created,
-			# not when they are completed
+			if self.browser_session is not None and not self.browser_session.browser_profile.keep_alive:
+				self.browser_session._intentional_stop = True
 
-			# Emit UpdateAgentTaskEvent at the END of run() with final task state
-			self.eventbus.dispatch(UpdateAgentTaskEvent.from_agent(self))
-
-			# Generate GIF if needed before stopping event bus
-			if self.settings.generate_gif:
-				output_path: str = 'agent_history.gif'
-				if isinstance(self.settings.generate_gif, str):
-					output_path = self.settings.generate_gif
-
-				# Lazy import gif module to avoid heavy startup cost
-				from browser_use.agent.gif import create_history_gif
-
-				create_history_gif(task=self.task, history=self.history, output_path=output_path)
-
-				# Only emit output file event if GIF was actually created
-				if Path(output_path).exists():
-					output_event = await CreateAgentOutputFileEvent.from_agent_and_file(self, output_path)
-					self.eventbus.dispatch(output_event)
+			self.logger.debug('🧹 Agent cleanup: emitting terminal runtime event')
+			await self.runtime_events.emit_terminal_event(
+				max_steps=max_steps,
+				agent_run_error=agent_run_error,
+				skip_telemetry=self._force_exit_telemetry_logged,
+			)
+			self.logger.debug('🧹 Agent cleanup: writing debug summary')
+			await write_run_debug_summary(
+				agent_directory=self.agent_directory,
+				logger=self.logger,
+				session_id=self.session_id,
+				agent_id=self.id,
+				task_id=self.task_id,
+				agent_run_error=agent_run_error,
+				history=self.history,
+				runtime_session=self.runtime_session,
+			)
 
 			# Log final messages to user based on outcome
+			self.logger.debug('🧹 Agent cleanup: logging final outcome')
 			self._log_final_outcome_messages()
 
 			# Display the sync URL at the end of the run
@@ -3086,8 +2773,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 			# Stop the event bus gracefully, waiting for all events to be processed
 			# Configurable via TIMEOUT_AgentEventBusStop env var (default: 3.0s)
+			self.logger.debug('🧹 Agent cleanup: stopping legacy eventbus')
 			await self.eventbus.stop(clear=True, timeout=_get_timeout('TIMEOUT_AgentEventBusStop', 3.0))
 
+			self.logger.debug('🧹 Agent cleanup: closing resources')
 			await self.close()
 
 	@observe_debug(ignore_input=True, ignore_output=True)

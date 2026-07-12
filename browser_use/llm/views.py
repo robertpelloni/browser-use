@@ -1,6 +1,8 @@
 from typing import Any, Generic, TypeVar, Union
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from browser_use.llm.messages import ToolCall
 
 T = TypeVar('T', bound=Union[BaseModel, str])
 
