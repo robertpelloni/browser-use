@@ -103,7 +103,11 @@ The <ground_truth> section contains verified correct information for this task. 
 The ground truth takes ABSOLUTE precedence over all other evaluation criteria. If the ground truth is not satisfied by the agent's execution and final response, the verdict MUST be false.
 """
 
+	today = datetime.now().strftime('%Y-%m-%d')
+
 	system_prompt = f"""You are an expert judge evaluating browser automation agent performance.
+
+<current_date>{today}</current_date>
 
 <evaluation_framework>
 {ground_truth_section}
