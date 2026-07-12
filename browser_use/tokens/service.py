@@ -416,6 +416,7 @@ class TokenCost:
 			model=model,
 			prompt_tokens=sum(u.usage.prompt_tokens for u in filtered_usage),
 			prompt_cached_tokens=sum(u.usage.prompt_cached_tokens or 0 for u in filtered_usage),
+			prompt_cache_creation_tokens=sum(u.usage.prompt_cache_creation_tokens or 0 for u in filtered_usage),
 			completion_tokens=sum(u.usage.completion_tokens for u in filtered_usage),
 			total_tokens=sum(u.usage.prompt_tokens + u.usage.completion_tokens for u in filtered_usage),
 		)

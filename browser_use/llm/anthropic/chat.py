@@ -28,6 +28,8 @@ from browser_use.llm.messages import BaseMessage
 from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
 
+logger = logging.getLogger(__name__)
+
 T = TypeVar('T', bound=BaseModel)
 
 _MINIMAX_DELIMITER = ']<]minimax[>['
@@ -500,6 +502,9 @@ class ChatAnthropic(BaseChatModel):
 		self, messages: list[BaseMessage], output_format: type[T] | None = None, **kwargs: Any
 	) -> ChatInvokeCompletion[T] | ChatInvokeCompletion[str]:
 		anthropic_messages, system_prompt = AnthropicMessageSerializer.serialize_messages(messages)
+
+		# Debug logging for cache_control verification
+		self._log_cache_debug(system_prompt, anthropic_messages)
 
 		try:
 			if output_format is None:
