@@ -466,6 +466,24 @@ class DOMWatchdog(BaseWatchdog):
 				self.logger.debug('🔍 DOMWatchdog.on_BrowserStateRequestEvent: Getting page info from CDP...')
 				page_info = await asyncio.wait_for(self._get_page_info(), timeout=1.0)
 				self.logger.debug(f'🔍 DOMWatchdog.on_BrowserStateRequestEvent: Got page info from CDP: {page_info}')
+			except asyncio.TimeoutError:
+				self.logger.warning(
+					'🔍 DOMWatchdog.on_BrowserStateRequestEvent: ⏰ Page info CDP call timed out after 15s, using fallback'
+				)
+				# Fallback to default viewport dimensions
+				viewport = self.browser_session.browser_profile.viewport or {'width': 1280, 'height': 720}
+				page_info = PageInfo(
+					viewport_width=viewport['width'],
+					viewport_height=viewport['height'],
+					page_width=viewport['width'],
+					page_height=viewport['height'],
+					scroll_x=0,
+					scroll_y=0,
+					pixels_above=0,
+					pixels_below=0,
+					pixels_left=0,
+					pixels_right=0,
+				)
 			except Exception as e:
 				self.logger.debug(
 					f'🔍 DOMWatchdog.on_BrowserStateRequestEvent: Failed to get page info from CDP: {e}, using fallback'
@@ -829,9 +847,11 @@ class DOMWatchdog(BaseWatchdog):
 		)
 
 		# Get layout metrics which includes all the information we need
+		self.logger.debug('🔍 DOMWatchdog._get_page_info: Requesting Page.getLayoutMetrics from CDP...')
 		metrics = await asyncio.wait_for(
 			cdp_session.cdp_client.send.Page.getLayoutMetrics(session_id=cdp_session.session_id), timeout=10.0
 		)
+		self.logger.debug('🔍 DOMWatchdog._get_page_info: ✅ Got layout metrics from CDP')
 
 		# Extract different viewport types
 		layout_viewport = metrics.get('layoutViewport', {})
