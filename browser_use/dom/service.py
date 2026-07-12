@@ -615,6 +615,7 @@ class DomService:
 				session_id=cdp_session.session_id,
 			)
 
+		@observe(ignore_input=True, ignore_output=True, name='cdp_create_dom_tree_request')
 		def create_dom_tree_request():
 			# NOTE: depth=-1 gets full tree, pierce=True includes shadow DOM
 			# These are likely necessary for complete DOM traversal but could be optimized in future
