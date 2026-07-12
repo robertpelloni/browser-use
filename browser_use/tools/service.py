@@ -33,7 +33,6 @@ from browser_use.browser.views import BrowserError
 from browser_use.dom.service import EnhancedDOMTreeNode
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.llm.base import BaseChatModel
-from browser_use.llm.messages import SystemMessage, UserMessage
 from browser_use.observability import observe_debug
 from browser_use.tools.registry.service import Registry
 from browser_use.tools.utils import get_click_description
@@ -1073,9 +1072,9 @@ class Tools(Generic[Context]):
 					logger.warning(f'Invalid output_schema, falling back to free-text extraction: {exc}')
 					output_schema = None
 
-			# Extract clean markdown using the unified method
-			try:
-				from browser_use.dom.markdown_extractor import extract_clean_markdown
+		# 			# Extract clean markdown using the unified method
+		# 			try:
+		# 				from browser_use.dom.markdown_extractor import extract_clean_markdown
 
 				content, content_stats = await extract_clean_markdown(
 					browser_session=browser_session, extract_links=extract_links, extract_images=extract_images
@@ -1083,8 +1082,8 @@ class Tools(Generic[Context]):
 			except Exception as e:
 				raise RuntimeError(f'Could not extract clean markdown: {type(e).__name__}')
 
-			# Original content length for processing
-			final_filtered_length = content_stats['final_filtered_chars']
+		# 			# Original content length for processing
+		# 			final_filtered_length = content_stats['final_filtered_chars']
 
 			# Structure-aware chunking replaces naive char-based truncation
 			from browser_use.dom.markdown_extractor import chunk_markdown_by_structure
@@ -1110,10 +1109,10 @@ class Tools(Generic[Context]):
 				content_stats['chunk_index'] = chunk.chunk_index
 				content_stats['total_chunks'] = chunk.total_chunks
 
-			# Add content statistics to the result
-			original_html_length = content_stats['original_html_chars']
-			initial_markdown_length = content_stats['initial_markdown_chars']
-			chars_filtered = content_stats['filtered_chars_removed']
+		# 			# Add content statistics to the result
+		# 			original_html_length = content_stats['original_html_chars']
+		# 			initial_markdown_length = content_stats['initial_markdown_chars']
+		# 			chars_filtered = content_stats['filtered_chars_removed']
 
 			stats_summary = f"""Content processed: {original_html_length:,} HTML chars → {initial_markdown_length:,} initial markdown → {final_filtered_length:,} filtered markdown"""
 			if start_from_char > 0:
@@ -1210,9 +1209,9 @@ You will be given a query, a JSON Schema, and the markdown of a webpage that has
 			system_prompt = """
 You are an expert at extracting data from the markdown of a webpage.
 
-<input>
-You will be given a query and the markdown of a webpage that has been filtered to remove noise and advertising content.
-</input>
+		# <input>
+		# You will be given a query and the markdown of a webpage that has been filtered to remove noise and advertising content.
+		# </input>
 
 <instructions>
 - You are tasked to extract information from the webpage that is relevant to the query.
@@ -1223,11 +1222,11 @@ You will be given a query and the markdown of a webpage that has been filtered t
 - If <already_collected> items are provided, exclude any results whose name/title/URL matches those already collected — do not include duplicates.
 </instructions>
 
-<output>
-- Your output should present ALL the information relevant to the query in a concise way.
-- Do not answer in conversational format - directly output the relevant information or that the information is unavailable.
-</output>
-""".strip()
+		# <output>
+		# - Your output should present ALL the information relevant to the query in a concise way.
+		# - Do not answer in conversational format - directly output the relevant information or that the information is unavailable.
+		# </output>
+		# """.strip()
 
 			already_collected_section = ''
 			if already_collected:
@@ -1238,16 +1237,16 @@ You will be given a query and the markdown of a webpage that has been filtered t
 				+ already_collected_section
 			)
 
-			try:
-				response = await asyncio.wait_for(
-					page_extraction_llm.ainvoke([SystemMessage(content=system_prompt), UserMessage(content=prompt)]),
-					timeout=120.0,
-				)
+		# 			try:
+		# 				response = await asyncio.wait_for(
+		# 					page_extraction_llm.ainvoke([SystemMessage(content=system_prompt), UserMessage(content=prompt)]),
+		# 					timeout=120.0,
+		# 				)
 
-				current_url = await browser_session.get_current_page_url()
-				extracted_content = (
-					f'<url>\n{current_url}\n</url>\n<query>\n{query}\n</query>\n<result>\n{response.completion}\n</result>'
-				)
+		# 				current_url = await browser_session.get_current_page_url()
+		# 				extracted_content = (
+		# 					f'<url>\n{current_url}\n</url>\n<query>\n{query}\n</query>\n<result>\n{response.completion}\n</result>'
+		# 				)
 
 				# Simple memory handling
 				MAX_MEMORY_LENGTH = 10000
@@ -1259,15 +1258,15 @@ You will be given a query and the markdown of a webpage that has been filtered t
 					memory = f'Query: {query}\nContent in {file_name} and once in <read_state>.'
 					include_extracted_content_only_once = True
 
-				logger.info(f'📄 {memory}')
-				return ActionResult(
-					extracted_content=extracted_content,
-					include_extracted_content_only_once=include_extracted_content_only_once,
-					long_term_memory=memory,
-				)
-			except Exception as e:
-				logger.debug(f'Error extracting content: {e}')
-				raise RuntimeError(str(e))
+		# 				logger.info(f'📄 {memory}')
+		# 				return ActionResult(
+		# 					extracted_content=extracted_content,
+		# 					include_extracted_content_only_once=include_extracted_content_only_once,
+		# 					long_term_memory=memory,
+		# 				)
+		# 			except Exception as e:
+		# 				logger.debug(f'Error extracting content: {e}')
+		# 				raise RuntimeError(str(e))
 
 		# --- Page search and exploration tools (zero LLM cost) ---
 
