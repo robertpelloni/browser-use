@@ -60,6 +60,8 @@ class ChatInvokeCompletion(BaseModel, Generic[T]):
 	# Thinking stuff
 	thinking: str | None = None
 	redacted_thinking: str | None = None
+	thought_signature: bytes | None = None
+	"""Gemini 3: Encrypted signature for multi-turn reasoning continuity."""
 
 	usage: ChatInvokeUsage | None
 	"""The usage of the response."""

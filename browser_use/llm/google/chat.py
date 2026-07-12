@@ -1008,19 +1008,25 @@ class ChatGoogle(BaseChatModel):
 
 			# Map to ThinkingLevel enum (SDK accepts string values)
 			level = types.ThinkingLevel(self.thinking_level.upper())
-			config['thinking_config'] = types.ThinkingConfigDict(thinking_level=level)
+			config['thinking_config'] = types.ThinkingConfigDict(
+				thinking_level=level, include_thoughts=True
+			)
 		elif is_gemini_3_flash:
 			# Gemini 3 Flash supports both thinking_level and thinking_budget
 			# If user set thinking_level, use that; otherwise default to thinking_budget=-1
 			if self.thinking_level is not None:
 				level = types.ThinkingLevel(self.thinking_level.upper())
-				config['thinking_config'] = types.ThinkingConfigDict(thinking_level=level)
+				config['thinking_config'] = types.ThinkingConfigDict(
+					thinking_level=level, include_thoughts=True
+				)
 			else:
 				if self.thinking_budget is None:
 					self.thinking_budget = -1
-				config['thinking_config'] = types.ThinkingConfigDict(thinking_budget=self.thinking_budget)
+				config['thinking_config'] = types.ThinkingConfigDict(
+					thinking_budget=self.thinking_budget, include_thoughts=True
+				)
 		else:
-			# Gemini 2.5 and earlier: use thinking_budget only
+			# Gemini 2.5 and earlier: use thinking_budget only (no include_thoughts support)
 			if self.thinking_level is not None:
 				self.logger.warning(
 					f'thinking_level="{self.thinking_level}" is not supported for this model. '
@@ -1063,6 +1069,7 @@ class ChatGoogle(BaseChatModel):
 						self.logger.warning('⚠️ Empty text response received')
 
 					usage = self._get_usage(response)
+					thinking, thought_signature = self._extract_thinking_and_signature(response)
 
 					return ChatInvokeCompletion(
 						completion=text,
@@ -1095,6 +1102,7 @@ class ChatGoogle(BaseChatModel):
 						self.logger.debug(f'✅ Got structured response in {elapsed:.2f}s')
 
 						usage = self._get_usage(response)
+						thinking, thought_signature = self._extract_thinking_and_signature(response)
 
 						# Extract thinking content (Gemini 3 specific)
 						thinking = self._extract_thinking(response)
@@ -1185,6 +1193,7 @@ class ChatGoogle(BaseChatModel):
 						self.logger.debug(f'✅ Got fallback response in {elapsed:.2f}s')
 
 						usage = self._get_usage(response)
+						thinking, thought_signature = self._extract_thinking_and_signature(response)
 
 						# Extract thinking content (Gemini 3 specific)
 						thinking = self._extract_thinking(response)
