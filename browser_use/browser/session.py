@@ -1616,6 +1616,7 @@ class BrowserSession(
 			return target.url
 		return 'about:blank'
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='get_current_page_title')
 	async def get_current_page_title(self) -> str:
 		"""Get the title of the current page."""
 		if self.agent_focus_target_id:

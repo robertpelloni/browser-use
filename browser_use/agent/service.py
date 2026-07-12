@@ -15,6 +15,7 @@ from browser_use.agent.message_manager.utils import save_conversation
 from browser_use.llm.base import BaseChatModel
 from browser_use.llm.messages import BaseMessage, ContentPartImageParam, ContentPartTextParam
 from browser_use.tokens.service import TokenCost
+from browser_use.observability import observe_debug, observe
 
 load_dotenv()
 
