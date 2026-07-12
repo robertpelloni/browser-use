@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from browser_use.browser.cloud.views import CloudBrowserParams
+from browser_use.browser.web_bot_auth import WebBotAuthConfig
 from browser_use.config import CONFIG
 from browser_use.utils import _log_pretty_path, logger
 
