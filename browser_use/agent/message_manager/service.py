@@ -36,72 +36,6 @@ from browser_use.utils import (
 logger = logging.getLogger(__name__)
 
 
-# ========== Logging Helper Functions ==========
-# These functions are used ONLY for formatting debug log output.
-# They do NOT affect the actual message content sent to the LLM.
-# All logging functions start with _log_ for easy identification.
-
-
-def _log_get_message_emoji(message: BaseMessage) -> str:
-	"""Get emoji for a message type - used only for logging display"""
-	emoji_map = {
-		'UserMessage': '💬',
-		'SystemMessage': '🧠',
-		'AssistantMessage': '🔨',
-	}
-	return emoji_map.get(message.__class__.__name__, '🎮')
-
-
-def _log_format_message_line(message: BaseMessage, content: str, is_last_message: bool, terminal_width: int) -> list[str]:
-	"""Format a single message for logging display"""
-	try:
-		lines = []
-
-		# Get emoji and token info
-		emoji = _log_get_message_emoji(message)
-		# token_str = str(message.metadata.tokens).rjust(4)
-		# TODO: fix the token count
-		token_str = '??? (TODO)'
-		prefix = f'{emoji}[{token_str}]: '
-
-		# Calculate available width (emoji=2 visual cols + [token]: =8 chars)
-		content_width = terminal_width - 10
-
-		# Handle last message wrapping
-		if is_last_message and len(content) > content_width:
-			# Find a good break point
-			break_point = content.rfind(' ', 0, content_width)
-			if break_point > content_width * 0.7:  # Keep at least 70% of line
-				first_line = content[:break_point]
-				rest = content[break_point + 1 :]
-			else:
-				# No good break point, just truncate
-				first_line = content[:content_width]
-				rest = content[content_width:]
-
-			lines.append(prefix + first_line)
-
-			# Second line with 10-space indent
-			if rest:
-				if len(rest) > terminal_width - 10:
-					rest = rest[: terminal_width - 10]
-				lines.append(' ' * 10 + rest)
-		else:
-			# Single line - truncate if needed
-			if len(content) > content_width:
-				content = content[:content_width]
-			lines.append(prefix + content)
-
-		return lines
-	except Exception as e:
-		logger.warning(f'Failed to format message line for logging: {e}')
-		# Return a simple fallback line
-		return ['❓[   ?]: [Error formatting message]']
-
-
-# ========== End of Logging Helper Functions ==========
-
-
 class MessageManager:
 	vision_detail_level: Literal['auto', 'low', 'high']
 
@@ -305,12 +239,11 @@ class MessageManager:
 		result: list[ActionResult] | None = None,
 		step_info: AgentStepInfo | None = None,
 	) -> None:
-		"""Update the agent history description"""
-
-		if result is None:
-			result = []
+		"""Update agent history with results"""
+		result = result or []
 		step_number = step_info.step_number if step_info else None
 
+		# Reset read state
 		self.state.read_state_description = ''
 		self.state.read_state_images = []  # Clear images from previous step
 
@@ -386,15 +319,43 @@ class MessageManager:
 			)
 			self.state.agent_history_items.append(history_item)
 
-	def _get_sensitive_data_description(self, current_page_url) -> str:
-		sensitive_data = self.sensitive_data
-		if not sensitive_data:
+	def _build_action_results(self, results: list[ActionResult]) -> str | None:
+		"""Build action results string from ActionResult list"""
+		if not results:
+			return None
+
+		action_results = []
+		for idx, action_result in enumerate(results, 1):
+			# Handle extracted content that should only appear once
+			if action_result.include_extracted_content_only_once and action_result.extracted_content:
+				self.state.read_state_description += action_result.extracted_content + '\n'
+
+			# Build action result text
+			if action_result.long_term_memory:
+				action_results.append(f'Action {idx}/{len(results)}: {action_result.long_term_memory}')
+			elif action_result.extracted_content and not action_result.include_extracted_content_only_once:
+				action_results.append(f'Action {idx}/{len(results)}: {action_result.extracted_content}')
+
+			# Handle errors
+			if action_result.error:
+				error_text = self._truncate_error(action_result.error)
+				action_results.append(f'Action {idx}/{len(results)}: {error_text}')
+
+		return f'Action Results:\n{chr(10).join(action_results)}' if action_results else None
+
+	def _truncate_error(self, error: str) -> str:
+		"""Truncate long error messages"""
+		if len(error) <= 200:
+			return error
+		return error[:100] + '......' + error[-100:]
+
+	def _get_sensitive_data_description(self, current_page_url: str) -> str:
+		"""Get description of available sensitive data placeholders"""
+		if not self.sensitive_data:
 			return ''
 
-		# Collect placeholders for sensitive data
-		placeholders: set[str] = set()
-
-		for key, value in sensitive_data.items():
+		placeholders = set()
+		for key, value in self.sensitive_data.items():
 			if isinstance(value, dict):
 				# New format: {domain: {key: value}}
 				if current_page_url and match_url_with_domain_pattern(current_page_url, key, True):
@@ -415,7 +376,11 @@ class MessageManager:
 			info += 'The system will automatically replace these tags with the actual secret values.'
 			return info
 
-		return ''
+		placeholder_list = sorted(placeholders)
+		return (
+			f'Here are placeholders for sensitive data:\n{placeholder_list}\n'
+			'To use them, write <secret>the placeholder name</secret>'
+		)
 
 	def _get_last_action_summary(self, model_output: AgentOutput | None = None, result: list[ActionResult] | None = None) -> str | None:
 		"""Generate summary of last action with JSON and results for display at prompt bottom"""
@@ -598,49 +563,27 @@ class MessageManager:
 		# Set the state message with caching enabled
 		self._set_message_with_type(state_message, 'state')
 
-	def _log_history_lines(self) -> str:
-		"""Generate a formatted log string of message history for debugging / printing to terminal"""
-		# TODO: fix logging
+	def _get_screenshots(self, browser_state_summary: BrowserStateSummary, agent_history_list: AgentHistoryList | None) -> list:
+		"""Get screenshots for the current step"""
+		screenshots = []
+		
+		# Get previous screenshots if needed
+		if agent_history_list and self.images_per_step > 1:
+			previous_screenshots = agent_history_list.screenshots(
+				n_last=self.images_per_step - 1,
+				return_none_if_not_screenshot=False
+			)
+			screenshots.extend(s for s in previous_screenshots if s is not None)
 
-		# try:
-		# 	total_input_tokens = 0
-		# 	message_lines = []
-		# 	terminal_width = shutil.get_terminal_size((80, 20)).columns
+		# Add current screenshot
+		if browser_state_summary.screenshot:
+			screenshots.append(browser_state_summary.screenshot)
 
-		# 	for i, m in enumerate(self.state.history.messages):
-		# 		try:
-		# 			total_input_tokens += m.metadata.tokens
-		# 			is_last_message = i == len(self.state.history.messages) - 1
-
-		# 			# Extract content for logging
-		# 			content = _log_extract_message_content(m.message, is_last_message, m.metadata)
-
-		# 			# Format the message line(s)
-		# 			lines = _log_format_message_line(m, content, is_last_message, terminal_width)
-		# 			message_lines.extend(lines)
-		# 		except Exception as e:
-		# 			logger.warning(f'Failed to format message {i} for logging: {e}')
-		# 			# Add a fallback line for this message
-		# 			message_lines.append('❓[   ?]: [Error formatting this message]')
-
-		# 	# Build final log message
-		# 	return (
-		# 		f'📜 LLM Message history ({len(self.state.history.messages)} messages, {total_input_tokens} tokens):\n'
-		# 		+ '\n'.join(message_lines)
-		# 	)
-		# except Exception as e:
-		# 	logger.warning(f'Failed to generate history log: {e}')
-		# 	# Return a minimal fallback message
-		# 	return f'📜 LLM Message history (error generating log: {e})'
-
-		return ''
+		return screenshots
 
 	@time_execution_sync('--get_messages')
 	def get_messages(self) -> list[BaseMessage]:
-		"""Get current message list, potentially trimmed to max tokens"""
-
-		# Log message history for debugging
-		logger.debug(self._log_history_lines())
+		"""Get current message list"""
 		self.last_input_messages = self.state.history.get_messages()
 		return self.last_input_messages
 
@@ -666,7 +609,9 @@ class MessageManager:
 
 	@time_execution_sync('--filter_sensitive_data')
 	def _filter_sensitive_data(self, message: BaseMessage) -> BaseMessage:
-		"""Filter out sensitive data from the message"""
+		"""Filter sensitive data from message content"""
+		if not self.sensitive_data:
+			return message
 
 		def replace_sensitive(value: str | MessagePart) -> str:
 			if not self.sensitive_data:
@@ -685,6 +630,8 @@ class MessageManager:
 
 			return redact_sensitive_string(value, sensitive_values)
 
+		# Replace sensitive values with placeholders
+		message = message.model_copy(deep=True)
 		if isinstance(message.content, str):
 			message.content = replace_sensitive(message.content)
 		elif isinstance(message.content, MessagePart):
@@ -692,6 +639,13 @@ class MessageManager:
 		elif isinstance(message.content, list):
 			for i, item in enumerate(message.content):
 				if isinstance(item, ContentPartTextParam):
-					item.text = replace_sensitive(item.text)
+					item.text = self._replace_sensitive_values(item.text, sensitive_values)
 					message.content[i] = item
+
 		return message
+
+	def _replace_sensitive_values(self, text: str, sensitive_values: dict[str, str]) -> str:
+		"""Replace sensitive values in text with placeholders"""
+		for key, value in sensitive_values.items():
+			text = text.replace(value, f'<secret>{key}</secret>')
+		return text

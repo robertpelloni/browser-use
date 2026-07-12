@@ -4,9 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from browser_use.llm.messages import (
-	BaseMessage,
-)
+from browser_use.llm.messages import BaseMessage
 
 if TYPE_CHECKING:
 	pass
@@ -81,6 +79,14 @@ class MessageHistory(BaseModel):
 		messages.extend(self.context_messages)
 
 		return messages
+
+	def clear_state_message(self) -> None:
+		"""Clear the state message"""
+		self.state_message = None
+
+	def add_consistent_message(self, message: BaseMessage) -> None:
+		"""Add a message to consistent messages"""
+		self.consistent_messages.append(message)
 
 
 class MessageManagerState(BaseModel):
