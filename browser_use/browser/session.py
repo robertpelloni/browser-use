@@ -397,6 +397,17 @@ class BrowserSession(BaseModel):
 		default_factory=lambda: DEFAULT_BROWSER_PROFILE,
 		description='BrowserProfile() options to use for the session, otherwise a default profile will be used',
 	)
+	
+	# Iframe processing configuration (gets values from browser_profile)
+	@property
+	def max_iframes(self) -> int:
+		"""Maximum number of iframe documents to process."""
+		return self.browser_profile.max_iframes
+	
+	@property
+	def max_iframe_depth(self) -> int:
+		"""Maximum depth for cross-origin iframe recursion."""
+		return self.browser_profile.max_iframe_depth
 
 	# LLM screenshot resizing configuration
 	llm_screenshot_size: tuple[int, int] | None = Field(
