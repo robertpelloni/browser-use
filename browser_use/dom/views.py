@@ -223,6 +223,8 @@ class SimplifiedNode:
 	should_display: bool = True
 	is_interactive: bool = False  # True if element is in selector_map
 
+	ignored_by_paint_order: bool = False
+
 	is_new: bool = False
 
 	ignored_by_paint_order: bool = False  # More info in dom/serializer/paint_order.py
