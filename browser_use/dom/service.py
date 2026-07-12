@@ -327,17 +327,18 @@ class DomService:
 				# The clientRects represent the viewport size
 				# Elements are visible if they fall within the viewport after accounting for scroll
 
-				# The viewport of the frame (what's actually visible)
-				viewport_left = 0  # Viewport always starts at 0 in frame coordinates
-				viewport_top = 0
-				viewport_right = frame.snapshot_node.clientRects.width
-				viewport_bottom = frame.snapshot_node.clientRects.height
+				# The viewport of the frame (what's actually visible) - extended by extend_viewport_px
+				viewport_left = 0 - extend_viewport_px  # Extend left
+				viewport_top = 0 - extend_viewport_px  # Extend up
+				viewport_right = frame.snapshot_node.clientRects.width + extend_viewport_px  # Extend right
+				viewport_bottom = frame.snapshot_node.clientRects.height + extend_viewport_px  # Extend down
 
 				# Adjust element bounds by the scroll offset to get position relative to viewport
 				# When scrolled down, scrollRects.y is positive, so we subtract it from element's y
 				adjusted_x = current_bounds.x - frame.snapshot_node.scrollRects.x
 				adjusted_y = current_bounds.y - frame.snapshot_node.scrollRects.y
 
+				# Check if element intersects with the extended viewport
 				frame_intersects = (
 					adjusted_x < viewport_right
 					and adjusted_x + current_bounds.width > viewport_left
