@@ -57,7 +57,7 @@ class ChatGoogle(BaseChatModel):
 		model: The Gemini model to use
 		temperature: Temperature for response generation
 		config: Additional configuration parameters to pass to generate_content
-			(e.g., tools, safety_settings, etc.).
+			(e.g., tools, safety_settings, etc.). Tools defined here can be cached.
 		api_key: Google API key
 		vertexai: Whether to use Vertex AI
 		credentials: Google credentials object
@@ -71,9 +71,20 @@ class ChatGoogle(BaseChatModel):
 		retry_base_delay: Base delay in seconds for exponential backoff (default: 1.0)
 		retry_max_delay: Maximum delay in seconds between retries (default: 60.0)
 
-	Example:
-		from google.genai import types
+	Context Caching:
+		Gemini 2.5 models automatically use implicit caching for repeated prefixes (min 1024 tokens).
+		Enable explicit caching with use_cache=True to cache system instructions and tools,
+		reducing costs by ~90% for cached content. Explicit caching is useful when:
+		- You have long system instructions (>1024 tokens)
+		- You want guaranteed caching across sessions
+		- You're using tools that should be cached
 
+	Examples:
+		# Basic usage (implicit caching automatic on 2.5 models)
+		llm = ChatGoogle(model='gemini-2.0-flash-exp')
+
+		# With tools (can be cached)
+		from google.genai import types
 		llm = ChatGoogle(
 			model='gemini-2.0-flash-exp',
 			config={
@@ -83,6 +94,14 @@ class ChatGoogle(BaseChatModel):
 			retryable_status_codes=[429, 500, 502, 503, 504],
 			retry_base_delay=1.0,
 			retry_max_delay=60.0,
+		)
+
+		# Enable explicit caching for system instructions + tools
+		llm = ChatGoogle(
+			model='gemini-2.0-flash-exp',
+			use_cache=True,
+			cache_ttl='3600s',  # 1 hour
+			config={'tools': [...]}
 		)
 	"""
 
@@ -114,8 +133,14 @@ class ChatGoogle(BaseChatModel):
 	location: str | None = None
 	http_options: types.HttpOptions | types.HttpOptionsDict | None = None
 
+	# Caching configuration
+	use_cache: bool = True  # Enable explicit context caching (default: True for cost savings)
+	cache_ttl: str = '300s'  # Cache time-to-live (default 5min)
+	cache_name: str | None = None  # Reuse existing cache by name
+
 	# Internal client cache to prevent connection issues
 	_client: genai.Client | None = None
+	_context_cache: types.CachedContent | None = None  # Explicit context cache
 
 	# Static
 	@property
@@ -561,15 +586,33 @@ class ChatGoogle(BaseChatModel):
 		if self.config:
 			config = self.config.copy()
 
+		# Extract tools from config if present (for caching)
+		tools_raw = config.get('tools') if self.config else None
+		tools: list[types.Tool] | None = None
+		if tools_raw and isinstance(tools_raw, list):
+			# Filter to only Tool objects (not dicts or other types)
+			tools = [t for t in tools_raw if isinstance(t, types.Tool)]
+
+		# Create or get context cache if enabled
+		context_cache = await self._create_or_get_cache(system_instruction, tools)
+
 		# Apply model-specific configuration (these can override config)
 		if self.temperature is not None:
 			config['temperature'] = self.temperature
 		else:
 			config['temperature'] = 1.0 if 'gemini-3' in self.model else 0.5
 
-		# Add system instruction if present
-		if system_instruction:
-			config['system_instruction'] = system_instruction
+		# If we have a cache, use it instead of system instruction
+		if context_cache and context_cache.name:
+			config['cached_content'] = context_cache.name
+			# Remove system_instruction and tools from config since they're in the cache
+			config.pop('system_instruction', None)
+			config.pop('tools', None)
+			self.logger.debug(f'📦 Using cached content: {context_cache.name}')
+		else:
+			# Add system instruction if present (no cache)
+			if system_instruction:
+				config['system_instruction'] = system_instruction
 
 		if self.top_p is not None:
 			config['top_p'] = self.top_p
