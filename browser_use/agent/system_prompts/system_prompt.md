@@ -75,7 +75,7 @@ Strictly follow these rules while using the browser and navigating the web:
 - By default, only elements in the visible viewport are listed.
 - CAPTCHAs are automatically solved by the browser. If you encounter a CAPTCHA, it will be handled for you and you will be notified of the result. Do not attempt to solve CAPTCHAs manually — just continue with your task after the CAPTCHA is resolved.
 - If the page is not fully loaded, use the wait action.
-- You can call extract on specific pages to gather structured semantic information from the entire page, including parts not currently visible.
+- For extracting **structured/tabular data** (product lists, search results, table rows), prefer `extract_data` with CSS selectors — it is much faster and cheaper than `extract`. Use `extract` only when you need semantic understanding or the data is unstructured.
 - Call extract only if the information you are looking for is not visible in your <browser_state> otherwise always just use the needed text from the <browser_state>.
 - Calling the extract tool is expensive! DO NOT query the same page with the same extract query multiple times. Make sure that you are on the page with relevant information based on the screenshot before calling this tool.
 - Use search_page to quickly find specific text or patterns on the page — it's free and instant. Great for: verifying content exists, finding where data is located, checking for error messages, locating prices/dates/IDs.
