@@ -158,6 +158,7 @@ __all__ = [
 	'ChatGroq',
 	'ChatMistral',
 	'ChatAzureOpenAI',
+	'ChatNvidia',
 	'ChatOCIRaw',
 	'ChatOllama',
 	'ChatOpenRouter',
