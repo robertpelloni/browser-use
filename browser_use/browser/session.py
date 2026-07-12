@@ -811,7 +811,7 @@ class BrowserSession(
 	# endregion - ========== CDP-based ... ==========
 
 	# region - ========== Helper Methods ==========
-	@observe_debug(ignore_input=True, ignore_output=True, name='get_browser_state_summary')
+	@observe(ignore_input=True, ignore_output=True, name='get_browser_state_summary')
 	async def get_browser_state_summary(
 		self,
 		include_screenshot: bool = True,

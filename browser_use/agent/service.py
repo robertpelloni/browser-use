@@ -1904,6 +1904,7 @@ class Agent(
 				f'Starting a browser-use agent with version {self.version}, with provider={self.llm.provider} and model={self.llm.model}'
 			)
 
+	@observe(ignore_input=True, ignore_output=True, name='agent_log_step_context')
 	def _log_step_context(self, browser_state_summary: BrowserStateSummary) -> None:
 		"""Log step context information"""
 		url = browser_state_summary.url if browser_state_summary else ''

@@ -873,7 +873,6 @@ class DOMWatchdog(BaseWatchdog):
 			raise
 
 	@time_execution_async('capture_clean_screenshot')
-	@observe_debug(ignore_input=True, ignore_output=True, name='capture_clean_screenshot')
 	async def _capture_clean_screenshot(self) -> str:
 		"""Capture a clean screenshot without JavaScript highlights."""
 		try:
@@ -949,6 +948,8 @@ class DOMWatchdog(BaseWatchdog):
 
 		return pagination_buttons_data
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='get_page_info')
+	@time_execution_async('get_page_info')
 	async def _get_page_info(self) -> 'PageInfo':
 		"""Get comprehensive page information using a single CDP call.
 

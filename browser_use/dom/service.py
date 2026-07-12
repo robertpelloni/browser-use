@@ -357,6 +357,7 @@ class DomService:
 		# If we reach here, element is visible in main viewport and all containing iframes
 		return True
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='get_ax_tree_for_all_frames')
 	async def _get_ax_tree_for_all_frames(self, target_id: TargetID) -> GetFullAXTreeReturns:
 		"""Recursively collect all frames and merge their accessibility trees into a single array."""
 
@@ -757,7 +758,7 @@ class DomService:
 			js_click_listener_backend_ids=js_click_listener_backend_ids if js_click_listener_backend_ids else None,
 		)
 
-	@observe_debug(ignore_input=True, ignore_output=True, name='get_dom_tree')
+	@observe(ignore_input=True, ignore_output=True, name='get_dom_tree')
 	async def get_dom_tree(
 		self,
 		target_id: TargetID,
@@ -1136,7 +1137,6 @@ class DomService:
 
 		return enhanced_dom_tree_node, timing_info
 
-	@observe_debug(ignore_input=True, ignore_output=True, name='get_serialized_dom_tree')
 	async def get_serialized_dom_tree(
 		self, previous_cached_state: SerializedDOMState | None = None, 
 		include_accessibility: bool = True  # OPTIMIZATION: Make AX tree optional
