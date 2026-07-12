@@ -439,11 +439,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 				else:
 					raise Exception('CDP session creation timed out - browser may be unresponsive')
 
-			# Get the correct session ID for the element's frame
-			session_id = cdp_session.session_id
+			# Step 1: Hover preparation - move mouse to element
+			await self._hover_element(element_node, cdp_session)
 
-			# Get element bounds
-			backend_node_id = element_node.backend_node_id
+			# Step 2: Wait for element to be enabled (not disabled)
+			await self._wait_element_enabled(element_node, cdp_session)
 
 			# For checkbox/radio: capture pre-click state to verify toggle worked
 			is_toggle_element = tag_name == 'input' and element_type in ('checkbox', 'radio')
