@@ -1,3 +1,6 @@
+from browser_use.utils import sanitize_sensitive_data
+
+
 class ModelError(Exception):
 	pass
 
