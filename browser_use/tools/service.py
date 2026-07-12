@@ -253,7 +253,9 @@ class Tools(ToolsExecutionMixin, Generic[Context]):
 		# 			initial_markdown_length = content_stats['initial_markdown_chars']
 		# 			chars_filtered = content_stats['filtered_chars_removed']
 
-			stats_summary = f"""Content processed: {original_html_length:,} HTML chars → {initial_markdown_length:,} initial markdown → {final_filtered_length:,} filtered markdown"""
+			stats_summary = (
+				f""" HTML chars → {initial_markdown_length:,} initial markdown → {final_filtered_length:,} filtered markdown"""
+			)
 			if start_from_char > 0:
 				stats_summary += f' (started from char {start_from_char:,})'
 			if truncated:
