@@ -2943,6 +2943,34 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if self.history._output_model_schema is None and self.output_model_schema is not None:
 				self.history._output_model_schema = self.output_model_schema
 
+			# Validate output with LLM (only once)
+			if not getattr(self.state, 'validation_attempted', False):
+				self.state.validation_attempted = True
+				should_continue = await self._validate_output_satisfaction()
+				if should_continue:
+					self.logger.info('Validation step determined user may not be satisfied, continuing for one more iteration...')
+					# Continue for one more step
+					try:
+						step_info = AgentStepInfo(step_number=self.state.n_steps, max_steps=max_steps + 1)
+						await asyncio.wait_for(
+							self.step(step_info),
+							timeout=self.settings.step_timeout,
+						)
+						if self.history.is_done():
+							await self.log_completion()
+							if self.register_done_callback:
+								if inspect.iscoroutinefunction(self.register_done_callback):
+									await self.register_done_callback(self.history)
+								else:
+									self.register_done_callback(self.history)
+					except TimeoutError:
+						error_msg = f'Validation step timed out after {self.settings.step_timeout} seconds'
+						self.logger.error(f'⏰ {error_msg}')
+						self.state.consecutive_failures += 1
+						self.state.last_result = [ActionResult(error=error_msg)]
+					except Exception as e:
+						self.logger.error(f'Validation step failed with exception: {e}', exc_info=True)
+
 			return self.history
 
 		except KeyboardInterrupt:
