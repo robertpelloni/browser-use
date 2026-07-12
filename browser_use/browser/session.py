@@ -1358,6 +1358,10 @@ class BrowserSession(
 
 		old_focus_target_id = self.agent_focus_target_id
 
+		# Refresh the cloud session details first because cloud infrastructure may rotate the
+		# CDP URL after a transport drop even while the browser session itself remains alive.
+		await self._refresh_cloud_cdp_url_for_reconnect()
+
 		# 1. Stop old CDPClient (WS is already dead, this just cleans internal state)
 		if self._cdp_client_root:
 			try:
