@@ -156,6 +156,32 @@ class Agent(
 		config_kwargs.update(overrides)
 		return cls(task=task, llm=llm, **config_kwargs)
 
+	# Type annotations for attributes that will be initialized during __init__
+	eventbus: Any
+	telemetry: Any
+	file_system: Any
+	file_system_path: str | None
+	version: str | None
+	source: str | None
+	sensitive_data: dict[str, str | dict[str, str]] | None
+	register_new_step_callback: Any
+	register_done_callback: Any
+	register_external_agent_status_raise_error_callback: Any
+	context: Any
+	has_downloads_path: bool
+	_last_known_downloads: list[str]
+	token_cost_service: Any
+	enable_cloud_sync: bool
+	cloud_sync: Any
+	_external_pause_event: Any
+	_force_exit_telemetry_logged: bool
+	_message_manager: MessageManager | None  # Will be initialized in __init__
+	unfiltered_actions: str  # Action descriptions for system prompt
+
+	# ============================================================================
+	# INITIALIZATION AND SETUP
+	# ============================================================================
+
 	@time_execution_sync('--init')
 	def __init__(
 		self,
@@ -291,6 +317,7 @@ class Agent(
 			source=source,
 		)
 
+		# Set defaults
 		if page_extraction_llm is None:
 			page_extraction_llm = llm
 		if judge_llm is None:
@@ -305,6 +332,29 @@ class Agent(
 		self.id = task_id or uuid7str()
 		self.task_id: str = self.id
 		self.session_id: str = uuid7str()
+		self.task = task
+		self.llm = llm
+		self.state = injected_agent_state or AgentState()
+
+		# Initialize attributes that are used throughout the class
+		self.sensitive_data = sensitive_data
+		self.register_new_step_callback = register_new_step_callback
+		self.register_done_callback = register_done_callback
+		self.register_external_agent_status_raise_error_callback = register_external_agent_status_raise_error_callback
+		self.context = context
+
+		# Initialize browser session and file system placeholders
+		self.browser_session: BrowserSession | None = None
+		self.file_system = None
+		# Initialize _message_manager as a placeholder - will be set properly by agent_utils.initialize_message_manager
+		self._message_manager: MessageManager | None = None
+
+		# Initialize additional attributes
+		self._force_exit_telemetry_logged = False
+
+		# Initialize download tracking attributes
+		self.has_downloads_path = False
+		self._last_known_downloads = []
 
 		base_profile = browser_profile or DEFAULT_BROWSER_PROFILE
 		if base_profile is DEFAULT_BROWSER_PROFILE:
@@ -419,6 +469,7 @@ class Agent(
 		if isinstance(message_compaction, bool):
 			message_compaction = MessageCompactionSettings(enabled=message_compaction)
 
+		# Create settings object
 		self.settings = AgentSettings(
 			use_vision=use_vision,
 			vision_detail_level=vision_detail_level,
@@ -572,19 +623,12 @@ class Agent(
 					'   \n'
 				)
 
-			# If we're using domain-specific credentials, validate domain patterns
-			elif has_domain_specific_credentials:
-				# For domain-specific format, ensure all domain patterns are included in allowed_domains
-				domain_patterns = [k for k, v in self.sensitive_data.items() if isinstance(v, dict)]
+		# Setup pause control
+		self.setup_service.setup_pause_control()
 
-				# Validate each domain pattern against allowed_domains
-				for domain_pattern in domain_patterns:
-					is_allowed = False
-					for allowed_domain in self.browser_profile.allowed_domains:
-						# Special cases that don't require URL matching
-						if domain_pattern == allowed_domain or allowed_domain == '*':
-							is_allowed = True
-							break
+		# Initialize additional services
+		self.agent_logger = AgentLogger(self)
+		self.history_replay_service = HistoryReplayService(self)
 
 						# Need to create example URLs to compare the patterns
 						# Extract the domain parts, ignoring scheme
@@ -659,6 +703,7 @@ class Agent(
 		# Simply delegate to message manager - no need for new task_id or events
 		# The task continues with new instructions, it doesn't end and start a new one
 		self.task = new_task
+		assert self._message_manager is not None, 'MessageManager is not initialized'
 		self._message_manager.add_new_task(new_task)
 		# Mark as follow-up task and recreate eventbus (gets shut down after each run)
 		self.state.follow_up_task = True
@@ -681,9 +726,9 @@ class Agent(
 				self.state.stopped = True
 				raise InterruptedError
 
-		if self.register_external_agent_status_raise_error_callback:
-			if await self.register_external_agent_status_raise_error_callback():
-				raise InterruptedError
+	def _update_available_file_paths(self, downloads: list[str]) -> None:
+		"""Update available_file_paths with downloaded files"""
+		self.filesystem_manager.update_available_file_paths(downloads)
 
 		if self.state.stopped:
 			raise InterruptedError
@@ -1659,6 +1704,7 @@ class Agent(
 				judge_log += f'   {judgement.reasoning}\n'
 				self.logger.info(judge_log)
 
+	@time_execution_async('--get_model_output_with_retry')
 	async def _get_model_output_with_retry(self, input_messages: list[BaseMessage]) -> AgentOutput:
 		"""Get model output with retry logic for empty actions"""
 		model_output = await self.get_model_output(input_messages)
@@ -1862,15 +1908,10 @@ class Agent(
 
 		self.history.add_item(history_item)
 
-	def _remove_think_tags(self, text: str) -> str:
-		THINK_TAGS = re.compile(r'<think>.*?</think>', re.DOTALL)
-		STRAY_CLOSE_TAG = re.compile(r'.*?</think>', re.DOTALL)
-		# Step 1: Remove well-formed <think>...</think>
-		text = re.sub(THINK_TAGS, '', text)
-		# Step 2: If there's an unmatched closing tag </think>,
-		#         remove everything up to and including that.
-		text = re.sub(STRAY_CLOSE_TAG, '', text)
-		return text.strip()
+	@time_execution_async('--_get_browser_state_with_recovery')
+	@observe_debug(name='get_browser_state_with_recovery')
+	async def _get_browser_state_with_recovery(self, cache_clickable_elements_hashes: bool = True) -> BrowserStateSummary:
+		"""Get browser state with multiple fallback strategies for error recovery"""
 
 	# region - URL replacement
 	def _replace_urls_in_text(self, text: str) -> tuple[str, dict[str, str]]:
@@ -2215,18 +2256,17 @@ class Agent(
 		if not result:
 			return None
 
-		step_duration = time.time() - step_start_time
-		action_count = len(result)
+	@time_execution_async('--_raise_if_stopped_or_paused')
+	async def _raise_if_stopped_or_paused(self) -> None:
+		"""Utility function that raises an InterruptedError if the agent is stopped or paused."""
 
-		# Count success and failures
-		success_count = sum(1 for r in result if not r.error)
-		failure_count = action_count - success_count
+		if self.register_external_agent_status_raise_error_callback:
+			if await self.register_external_agent_status_raise_error_callback():
+				raise InterruptedError
 
-		# Format success/failure indicators
-		success_indicator = f'✅ {success_count}' if success_count > 0 else ''
-		failure_indicator = f'❌ {failure_count}' if failure_count > 0 else ''
-		status_parts = [part for part in [success_indicator, failure_indicator] if part]
-		status_str = ' | '.join(status_parts) if status_parts else '✅ 0'
+		if self.state.stopped or self.state.paused:
+			# self.logger.debug('Agent paused after getting state')
+			raise InterruptedError
 
 		message = (
 			f'📍 Step {self.state.n_steps}: Ran {action_count} action{"" if action_count == 1 else "s"} '
@@ -2280,10 +2320,20 @@ class Agent(
 				self.logger.info('Did the Agent not work as expected? Let us fix this!')
 				self.logger.info('   Open a short issue on GitHub: https://github.com/browser-use/browser-use/issues')
 
-	def _log_agent_event(self, max_steps: int, agent_run_error: str | None = None) -> None:
-		"""Sent the agent event for this run to telemetry"""
+		if step_info and step_info.is_last_step():
+			# Add last step warning if needed
+			msg = 'Now comes your last step. Use only the "done" action now. No other actions - so here your action sequence must have length 1.'
+			msg += '\nIf the task is not yet fully finished as requested by the user, set success in "done" to false! E.g. if not all steps are fully completed.'
+			msg += '\nIf the task is fully finished, set success in "done" to true.'
+			msg += '\nInclude everything you found out for the ultimate task in the done text.'
+			self.logger.info('Last step finishing up')
+			self._message_manager._add_message_with_type(UserMessage(content=msg))
+			self.AgentOutput = self.DoneAgentOutput
 
-		token_summary = self.token_cost_service.get_usage_tokens_for_model(self.llm.model)
+	@time_execution_async('--_get_next_action')
+	async def _get_next_action(self, browser_state_summary: BrowserStateSummary, step_info: AgentStepInfo | None = None) -> None:
+		"""Execute LLM interaction with retry logic and handle callbacks"""
+		assert self._message_manager is not None, 'MessageManager is not initialized'
 
 		# Prepare action_history data correctly
 		action_history_data = []
@@ -2346,8 +2396,9 @@ class Agent(
 			)
 		)
 
-	async def take_step(self, step_info: AgentStepInfo | None = None) -> tuple[bool, bool]:
-		"""Take a step
+		try:
+			model_output = await self._get_model_output_with_retry(input_messages)
+			self.state.last_model_output = model_output
 
 		Returns:
 		        Tuple[bool, bool]: (is_done, is_valid)
@@ -2899,9 +2950,7 @@ class Agent(
 			return self.history
 
 		except Exception as e:
-			self.logger.error(f'Agent run failed with exception: {e}', exc_info=True)
-			agent_run_error = str(e)
-			raise e
+			self.logger.error(f'Error during run finalization: {e}')
 
 		finally:
 			self.logger.debug('🧹 Agent cleanup: start')
@@ -3388,6 +3437,7 @@ class Agent(
 			self.logger.debug('Full error traceback:', exc_info=True)
 			return ActionResult(error=f'AI step failed: {e}')
 
+	@time_execution_async('--rerun_history')
 	async def rerun_history(
 		self,
 		history: AgentHistoryList,
@@ -4187,6 +4237,7 @@ class Agent(
 
 		return await self.rerun_history(history, **kwargs)
 
+	@time_execution_sync('--save_history')
 	def save_history(self, file_path: str | Path | None = None) -> None:
 		"""Save the history to a file with sensitive data filtering"""
 		if not file_path:
