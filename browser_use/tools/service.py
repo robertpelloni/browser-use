@@ -30,7 +30,6 @@ from browser_use.tools.views import (
 	ScreenshotAction,
 	ScrollAction,
 	SearchAction,
-	SearchPageAction,
 	SelectDropdownOptionAction,
 	SendKeysAction,
 	StructuredDoneInput,
