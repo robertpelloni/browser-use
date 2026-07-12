@@ -129,6 +129,19 @@ class ChatAWSBedrock(BaseChatModel):
 			}
 		]
 
+	def _get_allowed_fields(self, output_format: type[BaseModel]) -> set[str]:
+		"""Get all allowed field names for the model, including aliases."""
+		allowed_fields = set(output_format.model_fields.keys())
+
+		# Add aliases and serialization names
+		for field_info in output_format.model_fields.values():
+			if hasattr(field_info, 'alias') and field_info.alias:
+				allowed_fields.add(field_info.alias)
+			if hasattr(field_info, 'serialization_alias') and field_info.serialization_alias:
+				allowed_fields.add(field_info.serialization_alias)
+
+		return allowed_fields
+
 	def _get_usage(self, response: dict[str, Any]) -> ChatInvokeUsage | None:
 		"""Extract usage information from the response."""
 		if 'usage' not in response:
@@ -188,7 +201,8 @@ class ChatAWSBedrock(BaseChatModel):
 			# Handle structured output via tool calling
 			if output_format is not None:
 				tools = self._format_tools_for_request(output_format)
-				body['toolConfig'] = {'tools': tools}
+				# Force tool usage with toolChoice - this is critical for AWS Bedrock
+				body['toolConfig'] = {'tools': tools, 'toolChoice': {'any': {}}}
 
 			# Add any additional request parameters
 			if self.request_params:
@@ -228,6 +242,12 @@ class ChatAWSBedrock(BaseChatModel):
 							tool_input = tool_use.get('input', {})
 
 							try:
+								# Filter out extra fields that AWS Bedrock Claude models might add
+								if isinstance(tool_input, dict):
+									allowed_fields = self._get_allowed_fields(output_format)
+									filtered_input = {k: v for k, v in tool_input.items() if k in allowed_fields}
+									tool_input = filtered_input or tool_input
+
 								# Validate and return the structured output
 								return ChatInvokeCompletion(
 									completion=output_format.model_validate(tool_input),
@@ -238,6 +258,10 @@ class ChatAWSBedrock(BaseChatModel):
 								if isinstance(tool_input, str):
 									try:
 										data = json.loads(tool_input)
+										# Filter extra fields from parsed JSON as well
+										if isinstance(data, dict):
+											allowed_fields = self._get_allowed_fields(output_format)
+											data = {k: v for k, v in data.items() if k in allowed_fields}
 										return ChatInvokeCompletion(
 											completion=output_format.model_validate(data),
 											usage=usage,
