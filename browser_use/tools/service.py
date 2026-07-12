@@ -748,9 +748,9 @@ You are an expert at extracting data from structured webpage content.
 			# Look up the node from the selector map
 			node = await browser_session.get_element_by_index(params.index)
 			if node is None:
-				msg = f'Element index {params.index} not available - page may have changed. Try refreshing browser state.'
+				msg = await _element_not_found_error(params.index, browser_session)
 				logger.warning(f'⚠️ {msg}')
-				return ActionResult(extracted_content=msg)
+				return ActionResult(error=msg)
 
 			# For ARIA comboboxes, resolve the controlled element if options aren't direct descendants
 			# Per ARIA spec, comboboxes reference their listbox via aria-controls or aria-owns
@@ -792,9 +792,9 @@ You are an expert at extracting data from structured webpage content.
 			# Look up the node from the selector map
 			node = await browser_session.get_element_by_index(params.index)
 			if node is None:
-				msg = f'Element index {params.index} not available - page may have changed. Try refreshing browser state.'
+				msg = await _element_not_found_error(params.index, browser_session)
 				logger.warning(f'⚠️ {msg}')
-				return ActionResult(extracted_content=msg)
+				return ActionResult(error=msg)
 
 			# For ARIA comboboxes, resolve the controlled element if options aren't direct descendants
 			# Per ARIA spec, comboboxes reference their listbox via aria-controls or aria-owns

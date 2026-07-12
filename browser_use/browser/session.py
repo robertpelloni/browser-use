@@ -1645,9 +1645,9 @@ class BrowserSession(
 			index: The element index from the serialized DOM
 
 		Returns:
-			EnhancedDOMTreeNode or None if index not found
+			EnhancedDOMTreeNode or None if index not found even after re-discovery
 		"""
-		#  Check cached selector map
+		# Fast path: element is in the current cached map
 		if self._cached_selector_map and index in self._cached_selector_map:
 			return self._cached_selector_map[index]
 
