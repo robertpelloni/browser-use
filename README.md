@@ -136,6 +136,15 @@ We benchmark Browser Use across 100 real-world browser tasks. Full benchmark is 
 
 <br/>
 
+## 🎯 Prompt Guide
+
+Want to get the best results from your browser agents? Check out our comprehensive **[Prompt Guide](PROMPT_GUIDE.md)** for:
+- Step-by-step prompting strategies for high accuracy
+- Troubleshooting when agents get stuck or wait too long
+- Complete reference of available tools and actions
+- Real-world examples with structured data extraction
+- Best practices and common pitfalls to avoid
+
 # Demos
 
 
