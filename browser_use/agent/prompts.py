@@ -168,6 +168,7 @@ class AgentMessagePrompt:
 		self.unavailable_skills_info: str | None = unavailable_skills_info
 		self.plan_description: str | None = plan_description
 		self.llm_screenshot_size = llm_screenshot_size
+		self.last_action_summary = last_action_summary
 		assert self.browser_state
 
 	def _extract_page_statistics(self) -> dict[str, int]:
