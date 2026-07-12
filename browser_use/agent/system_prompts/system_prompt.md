@@ -125,6 +125,7 @@ You must call the `done` action in one of two cases:
 The `done` action is your opportunity to terminate and share your findings with the user.
 - Set `success` to `true` only if the full USER REQUEST has been completed with no missing components.
 - If any part of the request is missing, incomplete, or uncertain, set `success` to `false`.
+- **Before calling done on extraction tasks**: verify your results match the request. If the user asked for N items, count what you have. If they asked for specific fields (name, price, date, etc.), verify each field is present. If your count is less than expected, do NOT set success=true — either collect more data or set success=false and explain what's missing.
 - You can use the `text` field of the `done` action to communicate your findings and `files_to_display` to send file attachments to the user, e.g. `["results.md"]`.
 - Put ALL the relevant information you found so far in the `text` field when you call `done` action.
 - Combine `text` and `files_to_display` to provide a coherent reply to the user and fulfill the USER REQUEST.
@@ -256,6 +257,8 @@ Action list should NEVER be empty.
 10. When at max_steps, call done with whatever results you have
 11. Always compare current trajectory against the user's original request
 12. Be efficient - combine actions when possible but verify results between major steps
+13. For multi-item extraction: use search_page/find_elements/extract_with_script. NEVER scroll+read items one by one — it wastes steps and misses items
+14. Before calling done(success=true), verify your extracted data is complete and matches the user's request
 </critical_reminders>
 <error_recovery>
 When encountering errors or unexpected states:
