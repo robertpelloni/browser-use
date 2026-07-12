@@ -1169,42 +1169,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 			if event.controlled_node is not None:
 				nodes_to_try.append((event.controlled_node, 'controlled'))
 
-			# Check if this is an ARIA combobox that needs expansion
-			# ARIA comboboxes have options in a separate element referenced by aria-controls
-			check_combobox_script = """
-			function() {
-				const element = this;
-				const role = element.getAttribute('role');
-				const ariaControls = element.getAttribute('aria-controls');
-				const ariaExpanded = element.getAttribute('aria-expanded');
-				
-				if (role === 'combobox' && ariaControls) {
-					return {
-						isCombobox: true,
-						ariaControls: ariaControls,
-						isExpanded: ariaExpanded === 'true',
-						tagName: element.tagName.toLowerCase()
-					};
-				}
-				return { isCombobox: false };
-			}
-			"""
-
-			combobox_check = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
-				params={
-					'functionDeclaration': check_combobox_script,
-					'objectId': object_id,
-					'returnByValue': True,
-				},
-				session_id=cdp_session.session_id,
-			)
-			combobox_info = combobox_check.get('result', {}).get('value', {})
-
-			# If it's an ARIA combobox with aria-controls, handle it specially
-			if combobox_info.get('isCombobox'):
-				return await self._handle_aria_combobox_options(cdp_session, object_id, combobox_info, index_for_logging)
-
-			# Use JavaScript to extract dropdown options (existing logic for non-combobox elements)
+			# Use JavaScript to extract dropdown options
 			options_script = """
 			function() {
 				const startElement = this;
@@ -1227,9 +1192,9 @@ class DefaultActionWatchdog(BaseWatchdog):
 						};
 					}
 
-					// Check if it's an ARIA dropdown/menu (not combobox - handled separately)
+					// Check if it's an ARIA dropdown/menu
 					const role = element.getAttribute('role');
-					if (role === 'menu' || role === 'listbox') {
+					if (role === 'menu' || role === 'listbox' || role === 'combobox') {
 						// Find all menu items/options
 						const menuItems = element.querySelectorAll('[role="menuitem"], [role="option"]');
 						const options = [];
