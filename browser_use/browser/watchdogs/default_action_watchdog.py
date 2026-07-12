@@ -944,6 +944,43 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 		return await TypeService(browser_session=self.browser_session)._trigger_framework_events(object_id, cdp_session)
 
+	async def _get_element_value(self, object_id: str, cdp_session) -> str | None:
+		"""Get the current value/textContent of an element."""
+		try:
+			get_value_script = """
+			function() {
+				const element = this;
+				if (!element) return null;
+
+				// For input/textarea elements, use .value
+				if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
+					return element.value || '';
+				}
+
+				// For contenteditable elements, use textContent
+				if (element.isContentEditable || element.getAttribute('contenteditable') === 'true') {
+					return element.textContent || '';
+				}
+
+				// For other elements (e.g., Draft.js divs), try value first, then textContent
+				return element.value || element.textContent || '';
+			}
+			"""
+
+			result = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': get_value_script,
+					'returnByValue': True,
+				},
+				session_id=cdp_session.session_id,
+			)
+
+			return result.get('result', {}).get('value')
+		except Exception as e:
+			self.logger.debug(f'Failed to get element value: {e}')
+			return None
+
 	async def _scroll_with_cdp_gesture(self, pixels: int) -> bool:
 		"""Compatibility wrapper for old direct helper callers."""
 		from browser_use.browser.services import ScrollService

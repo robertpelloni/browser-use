@@ -817,6 +817,7 @@ class BrowserSession(
 		include_screenshot: bool = True,
 		cached: bool = False,
 		include_recent_events: bool = False,
+		update_cache: bool = True,
 	) -> BrowserStateSummary:
 		if cached and self._cached_browser_state_summary is not None and self._cached_browser_state_summary.dom_state:
 			# Don't use cached state if it has 0 interactive elements
