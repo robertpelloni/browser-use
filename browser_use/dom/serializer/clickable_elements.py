@@ -177,12 +177,21 @@ class ClickableElementDetector:
 		# 	# Otherwise, SVG elements are decorative
 		# 	return False
 
-		# Tertiary check: elements with interactive attributes
-		if node.attributes:
-			# Check for event handlers or interactive attributes
-			interactive_attributes = {'onclick', 'onmousedown', 'onmouseup', 'onkeydown', 'onkeyup', 'tabindex'}
-			if any(attr in node.attributes for attr in interactive_attributes):
-				return True
+		# Enhanced tag check: Include truly interactive elements
+		# interactive_tags = {
+		# 	'button',
+		# 	'input',
+		# 	'select',
+		# 	'textarea',
+		# 	'a',
+		# 	'label',
+		# 	'details',
+		# 	'summary',
+		# 	'option',
+		# 	'optgroup',
+		# }
+		# if node.tag_name in interactive_tags:
+		# 	return True
 
 			# Check for interactive ARIA roles
 			if 'role' in node.attributes:
@@ -231,22 +240,8 @@ class ClickableElementDetector:
 			if node.ax_node.role in interactive_ax_roles:
 				return True
 
-		# ICON AND SMALL ELEMENT CHECK: Elements that might be icons
-		if (
-			node.snapshot_node
-			and node.snapshot_node.bounds
-			and 10 <= node.snapshot_node.bounds.width <= 50  # Icon-sized elements
-			and 10 <= node.snapshot_node.bounds.height <= 50
-		):
-			# Check if this small element has interactive properties
-			if node.attributes:
-				# Small elements with these attributes are likely interactive icons
-				icon_attributes = {'class', 'role', 'onclick', 'data-action', 'aria-label'}
-				if any(attr in node.attributes for attr in icon_attributes):
-					return True
-
-		# Final fallback: cursor style indicates interactivity (for cases Chrome missed)
-		if node.snapshot_node and node.snapshot_node.cursor_style and node.snapshot_node.cursor_style == 'pointer':
+		# Check cursor style
+		if ClickableElementDetector._has_interactive_cursor(node):
 			return True
 
 		return False
