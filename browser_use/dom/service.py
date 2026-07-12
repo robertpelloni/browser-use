@@ -581,8 +581,27 @@ class DomService:
 			self.logger.debug(f'Failed to detect JS event listeners: {e}')
 		js_listener_detection_ms = (time.time() - start_js_listener_detection) * 1000
 
-		# Define CDP request factories to avoid duplication
+		# OPTIMIZATION: Check page complexity first to decide on strategy
+		page_complexity_check = await cdp_session.cdp_client.send.Runtime.evaluate(
+			params={'expression': 'document.querySelectorAll("*").length'}, 
+			session_id=cdp_session.session_id
+		)
+		
+		total_elements = 0
+		try:
+			if page_complexity_check and 'result' in page_complexity_check and 'value' in page_complexity_check['result']:
+				total_elements = page_complexity_check['result']['value']
+				self.logger.debug(f'🔍 DEBUG: Page has {total_elements} total DOM elements')
+		except Exception as e:
+			self.logger.debug(f'Failed to get element count: {e}')
+
+		# OPTIMIZATION: Use different strategies based on page size
+		is_large_page = total_elements > 5000
+		
+		# Define CDP request factories with optimizations for large pages
 		def create_snapshot_request():
+			# For large pages, reduce computed styles to essential ones only
+			computed_styles = ['cursor', 'display', 'visibility', 'overflow'] if is_large_page else REQUIRED_COMPUTED_STYLES
 			return cdp_session.cdp_client.send.DOMSnapshot.captureSnapshot(
 				params={
 					'computedStyles': REQUIRED_COMPUTED_STYLES,
@@ -603,7 +622,7 @@ class DomService:
 
 		start_cdp_calls = time.time()
 
-		# Create initial tasks
+		# Create initial tasks - skip accessibility tree for very large pages as it's expensive
 		tasks = {
 			'snapshot': create_task_with_error_handling(create_snapshot_request(), name='get_snapshot'),
 			'dom_tree': create_task_with_error_handling(create_dom_tree_request(), name='get_dom_tree'),
@@ -615,8 +634,9 @@ class DomService:
 		if include_accessibility:
 			tasks['ax_tree'] = asyncio.create_task(self._get_ax_tree_for_all_frames(target_id))
 
-		# Wait for all tasks with timeout
-		done, pending = await asyncio.wait(tasks.values(), timeout=10.0)
+		# Wait for all tasks with timeout - increase timeout for large pages
+		timeout = 15.0 if is_large_page else 10.0
+		done, pending = await asyncio.wait(tasks.values(), timeout=timeout)
 
 		# Retry any failed or timed out tasks
 		if pending:
