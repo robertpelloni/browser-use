@@ -1023,12 +1023,13 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self.state.paused:
 			raise InterruptedError
 
-	@observe(name='agent.step', ignore_output=True, ignore_input=True)
-	@time_execution_async('--step')
+	@observe('agent-step', context=lambda agent: {'step': agent.state.n_steps})
 	async def step(self, step_info: AgentStepInfo | None = None) -> None:
 		"""Execute one step with parallel timelines"""
 		self.step_start_time = time.time()
 		browser_state_summary = None
+		# Track whether model output was successfully set in this step
+		model_output_set_this_step = False
 
 		try:
 			if self.browser_session:
@@ -1423,6 +1424,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		await self._demo_mode_log(f'Step error: {error_msg}', 'error', {'step': self.state.n_steps})
 		self.state.last_result = [ActionResult(error=error_msg)]
+		# Only clear model output if it wasn't successfully set in this step
+		# This prevents storing outdated model output from previous steps with current errors
+		# but preserves valid model output when only action execution fails
+		if not model_output_set_this_step:
+			self.state.last_model_output = None
 		return None
 
 	def _is_connection_like_error(self, error: Exception) -> bool:
