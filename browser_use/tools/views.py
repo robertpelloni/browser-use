@@ -101,9 +101,12 @@ GoToUrlAction = NavigateAction
 
 
 class ClickElementAction(BaseModel):
-	index: int | None = Field(default=None, ge=1, description='Element index from browser_state')
-	coordinate_x: int | None = Field(default=None, description='Horizontal coordinate relative to viewport left edge')
-	coordinate_y: int | None = Field(default=None, description='Vertical coordinate relative to viewport top edge')
+	coordinate_x: int = Field(description='Horizontal coordinate relative to viewport left edge')
+	coordinate_y: int = Field(description='Vertical coordinate relative to viewport top edge')
+	force: bool = Field(
+		default=False,
+		description='Set to True to bypass safety checks (file inputs, print dialogs, select elements). NOT RECOMMENDED - only use if you are certain the element is safe to click.',
+	)
 	# expect_download: bool = Field(default=False, description='set True if expecting a download, False otherwise')  # moved to downloads_watchdog.py
 	# click_count: int = 1  # TODO
 
@@ -183,7 +186,8 @@ class SendKeysAction(BaseModel):
 
 
 class UploadFileAction(BaseModel):
-	index: int
+	coordinate_x: int = Field(description='Horizontal coordinate relative to viewport left edge')
+	coordinate_y: int = Field(description='Vertical coordinate relative to viewport top edge')
 	path: str
 
 
@@ -255,9 +259,11 @@ class SaveAsPdfAction(BaseModel):
 
 
 class GetDropdownOptionsAction(BaseModel):
-	index: int
+	coordinate_x: int = Field(description='Horizontal coordinate relative to viewport left edge')
+	coordinate_y: int = Field(description='Vertical coordinate relative to viewport top edge')
 
 
 class SelectDropdownOptionAction(BaseModel):
-	index: int
+	coordinate_x: int = Field(description='Horizontal coordinate relative to viewport left edge')
+	coordinate_y: int = Field(description='Vertical coordinate relative to viewport top edge')
 	text: str = Field(description='exact text/value')

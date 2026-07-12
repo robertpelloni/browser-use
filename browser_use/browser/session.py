@@ -2431,21 +2431,23 @@ class BrowserSession(
 
 				document.body.appendChild(container);
 
-				// Animate in
-				setTimeout(() => {{
-					outerCircle.style.opacity = '0.8';
-					outerCircle.style.transform = 'scale(1)';
-					centerDot.style.opacity = '1';
-					centerDot.style.transform = 'scale(1)';
-				}}, 10);
+			// Animate in
+			setTimeout(() => {{
+				outerCircle.style.opacity = '0.8';
+				outerCircle.style.transform = 'scale(1)';
+				centerDot.style.opacity = '1';
+				centerDot.style.transform = 'scale(1)';
+			}}, 10);
 
-				// Animate out and remove
-				setTimeout(() => {{
-					outerCircle.style.opacity = '0';
-					outerCircle.style.transform = 'scale(1.5)';
-					centerDot.style.opacity = '0';
-					setTimeout(() => container.remove(), 300);
-				}}, duration);
+			// Animate out and remove - slower fade out for stickier effect
+			setTimeout(() => {{
+				outerCircle.style.transition = 'all 0.6s ease-out';
+				centerDot.style.transition = 'all 0.6s ease-out';
+				outerCircle.style.opacity = '0';
+				outerCircle.style.transform = 'scale(1.5)';
+				centerDot.style.opacity = '0';
+				setTimeout(() => container.remove(), 600);
+			}}, duration);
 
 				return {{ created: true }};
 			}})();

@@ -761,7 +761,9 @@ Available tabs:
 	def _get_agent_state_description(self) -> str:
 		_todo_contents = self.file_system.get_todo_contents() if self.file_system else ''
 		if not len(_todo_contents):
-			_todo_contents = '[empty todo.md, fill it when applicable]'
+			_todo_contents = ''
+		else:
+			_todo_contents = f'<todo_contents>\n{_todo_contents}\n</todo_contents>\n'
 
 		agent_state = f"""
 <file_system>
@@ -769,7 +771,6 @@ Available tabs:
 </file_system>
 <todo_contents>
 {_todo_contents}
-</todo_contents>
 """
 		if self.plan_description:
 			agent_state += f'<plan>\n{self.plan_description}\n</plan>\n'
@@ -839,7 +840,15 @@ Available tabs:
 			+ '\n</agent_history>\n\n'
 		)
 		state_description += '<agent_state>\n' + self._get_agent_state_description().strip('\n') + '\n</agent_state>\n'
-		state_description += '<browser_state>\n' + self._get_browser_state_description().strip('\n') + '\n</browser_state>\n'
+
+		# Only include browser_state if DOM tree was built (selector_map exists and has elements)
+		has_dom_tree = (
+			self.browser_state.dom_state
+			and self.browser_state.dom_state.selector_map
+			and len(self.browser_state.dom_state.selector_map) > 0
+		)
+		if has_dom_tree:
+			state_description += '<browser_state>\n' + self._get_browser_state_description().strip('\n') + '\n</browser_state>\n'
 		# Only add read_state if it has content
 		read_state_description = self.read_state_description.strip('\n').strip() if self.read_state_description else ''
 		if read_state_description:

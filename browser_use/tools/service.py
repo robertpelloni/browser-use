@@ -97,6 +97,66 @@ class Tools(ToolsExecutionMixin, Generic[Context]):
 		# Register click action (index-only by default)
 		self._register_click_action()
 
+		# async def _click_by_index(index: int, browser_session: BrowserSession) -> ActionResult:
+		# 	try:
+		# 		assert index != 0, (
+		# 			'Cannot click on element with index 0. If there are no interactive elements use wait(), refresh(), etc. to troubleshoot'
+		# 		)
+		# 		# Look up the node from the selector map
+		# 		node = await browser_session.get_element_by_index(index)
+		# 		if node is None:
+		# 			msg = f'Element index {index} not available - page may have changed. Try refreshing browser state.'
+		# 			logger.warning(f'⚠️ {msg}')
+		# 			return ActionResult(extracted_content=msg)
+
+		# 		# Get description of clicked element
+		# 		element_desc = get_click_description(node)
+
+		# 		# Highlight the element being clicked (truly non-blocking)
+		# 		create_task_with_error_handling(
+		# 			browser_session.highlight_interaction_element(node), name='highlight_click_element', suppress_exceptions=True
+		# 		)
+
+		# 		event = browser_session.event_bus.dispatch(ClickElementEvent(node=node))
+		# 		await event
+		# 		# Wait for handler to complete and get any exception or metadata
+		# 		click_metadata = await event.event_result(raise_if_any=True, raise_if_none=False)
+
+		# 		# Check if result contains validation error (e.g., trying to click <select> or file input)
+		# 		if isinstance(click_metadata, dict) and 'validation_error' in click_metadata:
+		# 			error_msg = click_metadata['validation_error']
+		# 			# If it's a select element, try to get dropdown options as a helpful shortcut
+		# 			if 'Cannot click on <select> elements.' in error_msg:
+		# 				try:
+		# 					# Get element center coordinates from its bounding box
+		# 					if node.absolute_position:
+		# 						center_x = int(node.absolute_position.x + node.absolute_position.width / 2)
+		# 						center_y = int(node.absolute_position.y + node.absolute_position.height / 2)
+		# 						return await dropdown_options(
+		# 							params=GetDropdownOptionsAction(coordinate_x=center_x, coordinate_y=center_y),
+		# 							browser_session=browser_session
+		# 						)
+		# 				except Exception as dropdown_error:
+		# 					logger.debug(
+		# 						f'Failed to get dropdown options as shortcut during click on dropdown: {type(dropdown_error).__name__}: {dropdown_error}'
+		# 					)
+		# 			return ActionResult(error=error_msg)
+
+		# 		# Build memory with element info
+		# 		memory = f'Clicked {element_desc}'
+		# 		logger.info(f'🖱️ {memory}')
+
+		# 		# Include click coordinates in metadata if available
+		# 		return ActionResult(
+		# 			extracted_content=memory,
+		# 			metadata=click_metadata if isinstance(click_metadata, dict) else None,
+		# 		)
+		# 	except BrowserError as e:
+		# 		return handle_browser_error(e)
+		# 	except Exception as e:
+		# 		error_msg = f'Failed to click element {index}: {str(e)}'
+		# 		return ActionResult(error=error_msg)
+
 		@self.registry.action(
 			'Input text into element by index. Clears existing text by default; pass text="" to clear only, or clear=False to append.',
 			param_model=InputTextAction,
@@ -115,7 +175,7 @@ class Tools(ToolsExecutionMixin, Generic[Context]):
 			)
 
 		@self.registry.action(
-			'',
+			'Upload a file to a file input element at coordinates.',
 			param_model=UploadFileAction,
 		)
 		async def upload_file(
@@ -742,13 +802,16 @@ You are an expert at extracting data from structured webpage content.
 		# Dropdown Actions
 
 		@self.registry.action(
-			'',
+			'Get all options from a dropdown at coordinates.',
 			param_model=GetDropdownOptionsAction,
 		)
 		async def dropdown_options(params: GetDropdownOptionsAction, browser_session: BrowserSession):
 			"""Get all options from a native dropdown or ARIA menu"""
-			# Look up the node from the selector map
-			node = await browser_session.get_element_by_index(params.index)
+			# Convert coordinates from LLM size to viewport size
+			actual_x, actual_y = _convert_llm_coordinates_to_viewport(params.coordinate_x, params.coordinate_y, browser_session)
+
+			# Get element at coordinates (no DOM tree needed!)
+			node = await browser_session.get_dom_element_at_coordinates(actual_x, actual_y)
 			if node is None:
 				msg = await _element_not_found_error(params.index, browser_session)
 				logger.warning(f'⚠️ {msg}')
@@ -786,13 +849,16 @@ You are an expert at extracting data from structured webpage content.
 			)
 
 		@self.registry.action(
-			'Set the option of a <select> element.',
+			'Set the option of a dropdown element at coordinates.',
 			param_model=SelectDropdownOptionAction,
 		)
 		async def select_dropdown(params: SelectDropdownOptionAction, browser_session: BrowserSession):
 			"""Select dropdown option by the text of the option you want to select"""
-			# Look up the node from the selector map
-			node = await browser_session.get_element_by_index(params.index)
+			# Convert coordinates from LLM size to viewport size
+			actual_x, actual_y = _convert_llm_coordinates_to_viewport(params.coordinate_x, params.coordinate_y, browser_session)
+
+			# Get element at coordinates (no DOM tree needed!)
+			node = await browser_session.get_dom_element_at_coordinates(actual_x, actual_y)
 			if node is None:
 				msg = await _element_not_found_error(params.index, browser_session)
 				logger.warning(f'⚠️ {msg}')

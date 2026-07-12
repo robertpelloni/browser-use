@@ -10,6 +10,7 @@ from browser_use.browser.events import (
 	GoBackEvent,
 	GoForwardEvent,
 	RefreshEvent,
+	ScrollAtCoordinateEvent,
 	ScrollEvent,
 	ScrollToTextEvent,
 	SelectDropdownOptionEvent,
@@ -140,6 +141,63 @@ class DefaultActionWatchdog(BaseWatchdog):
 			force=force,
 		)
 
+	@observe_debug(ignore_input=True, ignore_output=True, name='click_coordinate_event')
+	async def on_ClickCoordinateEvent(self, event: 'ClickCoordinateEvent') -> dict | None:
+		"""Handle click at coordinates with CDP."""
+		try:
+			# Check if session is alive before attempting any operations
+			if not self.browser_session.agent_focus_target_id:
+				error_msg = 'Cannot execute click: browser session is corrupted (target_id=None). Session may have crashed.'
+				self.logger.error(f'{error_msg}')
+				raise BrowserError(error_msg)
+
+			# If force=True, skip safety checks and click directly
+			if event.force:
+				self.logger.debug(f'Force clicking at coordinates ({event.coordinate_x}, {event.coordinate_y})')
+				return await self._click_on_coordinate(event.coordinate_x, event.coordinate_y, force=True)
+
+			# Get element at coordinates for safety checks
+			element_node = await self.browser_session.get_dom_element_at_coordinates(event.coordinate_x, event.coordinate_y)
+			if element_node is None:
+				# No element found, click directly
+				self.logger.debug(
+					f'No element found at coordinates ({event.coordinate_x}, {event.coordinate_y}), proceeding with click anyway'
+				)
+				return await self._click_on_coordinate(event.coordinate_x, event.coordinate_y, force=False)
+
+			# Safety check: file input
+			if self.browser_session.is_file_input(element_node):
+				msg = f'Cannot click at ({event.coordinate_x}, {event.coordinate_y}) - element is a file input. To upload files please use upload_file action'
+				self.logger.info(f'{msg}')
+				return {'validation_error': msg}
+
+			# Safety check: select element
+			tag_name = element_node.tag_name.lower() if element_node.tag_name else ''
+			if tag_name == 'select':
+				msg = f'Cannot click at ({event.coordinate_x}, {event.coordinate_y}) - element is a <select>. Use dropdown_options action instead.'
+				self.logger.info(f'{msg}')
+				return {'validation_error': msg}
+
+			# Safety check: print-related elements
+			is_print_element = self._is_print_related_element(element_node)
+			if is_print_element:
+				self.logger.info(
+					f'🖨️ Detected print button at ({event.coordinate_x}, {event.coordinate_y}), generating PDF directly instead of opening dialog...'
+				)
+				click_metadata = await self._handle_print_button_click(element_node)
+				if click_metadata and click_metadata.get('pdf_generated'):
+					msg = f'Generated PDF: {click_metadata.get("path")}'
+					self.logger.info(f'💾 {msg}')
+					return click_metadata
+				else:
+					self.logger.warning('⚠️ PDF generation failed, falling back to regular click')
+
+			# All safety checks passed, click at coordinates
+			return await self._click_on_coordinate(event.coordinate_x, event.coordinate_y, force=False)
+
+		except Exception:
+			raise
+
 	async def on_TypeTextEvent(self, event: TypeTextEvent) -> dict | None:
 		"""Compatibility adapter for legacy event-based text entry dispatch."""
 		return await self.type_text(
@@ -221,6 +279,46 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			# Log success
 			self.logger.debug(f'📜 Scrolled {event.direction} by {event.amount} pixels')
+			return None
+		except Exception as e:
+			raise
+
+	async def on_ScrollAtCoordinateEvent(self, event: ScrollAtCoordinateEvent) -> None:
+		"""Handle scroll at specific coordinates using CDP synthesizeScrollGesture."""
+		# Check if we have a current target for scrolling
+		if not self.browser_session.agent_focus_target_id:
+			error_msg = 'No active target for scrolling'
+			raise BrowserError(error_msg)
+
+		try:
+			# Get focused CDP session
+			cdp_session = await self.browser_session.get_or_create_cdp_session()
+			cdp_client = cdp_session.cdp_client
+			session_id = cdp_session.session_id
+
+			# Convert scroll deltas to gesture distances
+			# Note: synthesizeScrollGesture uses opposite directions:
+			# - positive yDistance = scroll UP (opposite of mouseWheel deltaY)
+			# - positive xDistance = scroll LEFT (opposite of mouseWheel deltaX)
+			# So we negate the values to maintain the same behavior as before
+			params: dict[str, float] = {
+				'x': float(event.coordinate_x),
+				'y': float(event.coordinate_y),
+			}
+			if event.scroll_x != 0:
+				params['xDistance'] = float(-event.scroll_x)
+			if event.scroll_y != 0:
+				params['yDistance'] = float(-event.scroll_y)
+
+			# Synthesize scroll gesture at the specified coordinates
+			await cdp_client.send.Input.synthesizeScrollGesture(
+				params=params,  # type: ignore[arg-type]
+				session_id=session_id,
+			)
+
+			self.logger.debug(
+				f'📄 Scrolled at ({event.coordinate_x}, {event.coordinate_y}) by deltaX={event.scroll_x}, deltaY={event.scroll_y}'
+			)
 			return None
 		except Exception as e:
 			raise

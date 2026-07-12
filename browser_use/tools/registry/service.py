@@ -69,6 +69,7 @@ class Registry(Generic[Context]):
 			'page_extraction_llm': BaseChatModel,
 			'available_file_paths': list,
 			'has_sensitive_data': bool,
+			'sensitive_data': None,  # Complex union type dict[str, str | dict[str, str]] | None - skip validation
 			'file_system': FileSystem,
 			'extraction_schema': None,  # dict | None, skip type validation
 		}
@@ -325,10 +326,12 @@ class Registry(Generic[Context]):
 		extraction_schema: dict | None = None,
 	) -> Any:
 		"""Execute a registered action with simplified parameter handling"""
+
 		if action_name not in self.registry.actions:
 			raise ValueError(f'Action {action_name} not found')
 
 		action = self.registry.actions[action_name]
+
 		try:
 			# Create the validated Pydantic model
 			try:
@@ -377,8 +380,10 @@ class Registry(Generic[Context]):
 			# All functions are now normalized to accept kwargs only
 			# Call with params and unpacked special context
 			try:
-				return await action.function(params=validated_params, **special_context)
+				result = await action.function(params=validated_params, **special_context)
+				return result
 			except Exception as e:
+
 				raise
 
 		except ValueError as e:
@@ -392,6 +397,7 @@ class Registry(Generic[Context]):
 		except TimeoutError as e:
 			raise RuntimeError(f'Error executing action {action_name} due to timeout.') from e
 		except Exception as e:
+
 			raise RuntimeError(f'Error executing action {action_name}: {str(e)}') from e
 
 	def _log_sensitive_data_usage(self, placeholders_used: set[str], current_url: str | None) -> None:
