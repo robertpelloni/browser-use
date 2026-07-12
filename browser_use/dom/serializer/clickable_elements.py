@@ -79,7 +79,7 @@ class ClickableElementDetector:
 			# Allow other heuristics (aria roles, event handlers, pointer) to decide
 
 		# SEARCH ELEMENT DETECTION: Check for search-related classes and attributes
-		if node.attributes:
+		if node.attributes and False:
 			search_indicators = {
 				'search',
 				'magnify',

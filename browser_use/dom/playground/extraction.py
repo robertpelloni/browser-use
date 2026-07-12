@@ -20,7 +20,7 @@ TIMEOUT = 60
 async def test_focus_vs_all_elements():
 	browser_session = BrowserSession(
 		browser_profile=BrowserProfile(
-			# executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+			executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
 			window_size=ViewportSize(width=1100, height=1000),
 			disable_security=False,
 			wait_for_network_idle_page_load_time=1,
