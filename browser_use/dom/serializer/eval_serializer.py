@@ -13,7 +13,7 @@ from browser_use.dom.views import (
 # NOTE: Removed 'id' and 'class' to force more robust structural selectors
 EVAL_KEY_ATTRIBUTES = [
 	'id',  # Removed - can have special chars, forces structural selectors
-	'class',  # Removed - can have special chars like +, forces structural selectors
+	# 'class',  # Removed - can have special chars like +, forces structural selectors
 	'name',
 	'type',
 	'placeholder',
@@ -166,14 +166,14 @@ class DOMEvalSerializer:
 
 		# Skip excluded nodes but process children
 		if hasattr(node, 'excluded_by_parent') and node.excluded_by_parent:
-			return DOMEvalSerializer._serialize_children(node, include_attributes, depth)
+			return DOMEvalSerializer._serialize_children(node, include_attributes, depth, use_indentation)
 
 		# Skip nodes marked as should_display=False
 		if not node.should_display:
-			return DOMEvalSerializer._serialize_children(node, include_attributes, depth)
+			return DOMEvalSerializer._serialize_children(node, include_attributes, depth, use_indentation)
 
 		formatted_text = []
-		depth_str = depth * '\t'
+		depth_str = (depth * '\t') if use_indentation else ''
 
 		if node.original_node.node_type == NodeType.ELEMENT_NODE:
 			tag = node.original_node.tag_name.lower()
@@ -188,7 +188,7 @@ class DOMEvalSerializer:
 
 			# Special handling for iframes - show them with their content
 			if tag in ['iframe', 'frame']:
-				return DOMEvalSerializer._serialize_iframe(node, include_attributes, depth)
+				return DOMEvalSerializer._serialize_iframe(node, include_attributes, depth, use_indentation)
 
 			# Skip SVG elements entirely - they're just decorative graphics with no interaction value
 			# Show the <svg> tag itself to indicate graphics, but don't recurse into children
@@ -275,7 +275,9 @@ class DOMEvalSerializer:
 		return '\n'.join(formatted_text)
 
 	@staticmethod
-	def _serialize_children(node: SimplifiedNode, include_attributes: list[str], depth: int) -> str:
+	def _serialize_children(
+		node: SimplifiedNode, include_attributes: list[str], depth: int, use_indentation: bool = False
+	) -> str:
 		"""Helper to serialize all children of a node."""
 		children_output = []
 
@@ -354,7 +356,7 @@ class DOMEvalSerializer:
 					total_links_skipped = 0
 				consecutive_link_count = 0
 
-			child_text = DOMEvalSerializer.serialize_tree(child, include_attributes, depth)
+			child_text = DOMEvalSerializer.serialize_tree(child, include_attributes, depth, use_indentation)
 			if child_text:
 				children_output.append(child_text)
 
@@ -447,10 +449,10 @@ class DOMEvalSerializer:
 		return cap_text_length(combined, 20)
 
 	@staticmethod
-	def _serialize_iframe(node: SimplifiedNode, include_attributes: list[str], depth: int) -> str:
+	def _serialize_iframe(node: SimplifiedNode, include_attributes: list[str], depth: int, use_indentation: bool = False) -> str:
 		"""Handle iframe serialization with content document."""
 		formatted_text = []
-		depth_str = depth * '\t'
+		depth_str = (depth * '\t') if use_indentation else ''
 		tag = node.original_node.tag_name.lower()
 
 		# Build minimal iframe marker with key attributes
@@ -471,7 +473,8 @@ class DOMEvalSerializer:
 		# If iframe has content document, serialize its content
 		if node.original_node.content_document:
 			# Add marker for iframe content
-			formatted_text.append(f'{depth_str}\t#iframe-content')
+			iframe_content_indent = (depth_str + '\t') if use_indentation else ''
+			formatted_text.append(f'{iframe_content_indent}#iframe-content')
 
 			# Process content document children
 			for child_node in node.original_node.content_document.children_nodes or []:
