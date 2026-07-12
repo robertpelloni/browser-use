@@ -586,7 +586,7 @@ class DomService:
 			return cdp_session.cdp_client.send.DOMSnapshot.captureSnapshot(
 				params={
 					'computedStyles': REQUIRED_COMPUTED_STYLES,
-					'includePaintOrder': True,
+					'includePaintOrder': False,  # OPTIMIZED: Never used in processing
 					'includeDOMRects': True,
 					'includeBlendedBackgroundColors': False,
 					'includeTextColorOpacities': False,
@@ -595,6 +595,8 @@ class DomService:
 			)
 
 		def create_dom_tree_request():
+			# NOTE: depth=-1 gets full tree, pierce=True includes shadow DOM
+			# These are likely necessary for complete DOM traversal but could be optimized in future
 			return cdp_session.cdp_client.send.DOM.getDocument(
 				params={'depth': -1, 'pierce': True}, session_id=cdp_session.session_id
 			)
@@ -608,6 +610,10 @@ class DomService:
 			'ax_tree': create_task_with_error_handling(self._get_ax_tree_for_all_frames(target_id), name='get_ax_tree'),
 			'device_pixel_ratio': create_task_with_error_handling(self._get_viewport_ratio(target_id), name='get_viewport_ratio'),
 		}
+		
+		# OPTIMIZATION: Only include accessibility tree if requested
+		if include_accessibility:
+			tasks['ax_tree'] = asyncio.create_task(self._get_ax_tree_for_all_frames(target_id))
 
 		# Wait for all tasks with timeout
 		done, pending = await asyncio.wait(tasks.values(), timeout=10.0)
@@ -628,6 +634,9 @@ class DomService:
 					self._get_viewport_ratio(target_id), name='get_viewport_ratio_retry'
 				),
 			}
+			# OPTIMIZATION: Only add AX tree retry if it was requested
+			if 'ax_tree' in tasks:
+				retry_map[tasks['ax_tree']] = lambda: asyncio.create_task(self._get_ax_tree_for_all_frames(target_id))
 
 			# Create new tasks only for the ones that didn't complete
 			for key, task in tasks.items():
@@ -682,7 +691,8 @@ class DomService:
 
 		snapshot = results['snapshot']
 		dom_tree = results['dom_tree']
-		ax_tree = results['ax_tree']
+		# OPTIMIZATION: Handle optional accessibility tree
+		ax_tree = results.get('ax_tree', {'nodes': []})  # Empty if not requested
 		device_pixel_ratio = results['device_pixel_ratio']
 		end_cdp_calls = time.time()
 		cdp_calls_ms = (end_cdp_calls - start_cdp_calls) * 1000
@@ -1107,7 +1117,8 @@ class DomService:
 
 	@observe_debug(ignore_input=True, ignore_output=True, name='get_serialized_dom_tree')
 	async def get_serialized_dom_tree(
-		self, previous_cached_state: SerializedDOMState | None = None
+		self, previous_cached_state: SerializedDOMState | None = None, 
+		include_accessibility: bool = True  # OPTIMIZATION: Make AX tree optional
 	) -> tuple[SerializedDOMState, EnhancedDOMTreeNode, dict[str, float]]:
 		"""Get the serialized DOM tree representation for LLM consumption.
 
